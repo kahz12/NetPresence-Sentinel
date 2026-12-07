@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "netpresence-sentinel"
+version = "0.1.0"
+description = "Local-first event-driven LAN presence detection and IoT security sentinel for Home Assistant"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "kahz12" }]
+dependencies = [
+    "aiomqtt>=2.3",
+    "aiosqlite>=0.20",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pyyaml>=6.0",
+    "scapy>=2.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.11",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "types-PyYAML>=6.0",
+]
+
+[project.urls]
+Repository = "https://github.com/kahz12/NetPresence-Sentinel"
+
+[project.scripts]
+netpresence = "netpresence.main:cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/netpresence"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "ASYNC", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+# Se aplica comprobación estricta de tipos sobre el código de producción y la suite de pruebas.
+strict = true
+files = ["src/netpresence", "tests"]
+
+# Scapy construye dinámicamente sus capas de protocolo (ARP, BOOTP, DHCP, DNS) y no distribuye
+# stubs PEP 561 completos, por lo que se omiten sus importaciones sin tipado.
+[[tool.mypy.overrides]]
+module = ["scapy.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Ejecuta automáticamente las corrutinas de prueba en un event loop aislado por función, evitando
+# fugas de estado o tareas pendientes entre casos de prueba.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

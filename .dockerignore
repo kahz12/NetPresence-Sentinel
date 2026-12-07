@@ -1,0 +1,45 @@
+# Entornos virtuales y artefactos locales
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+**/*.egg-info/
+dist/
+build/
+
+# Cachés de herramientas, entornos de desarrollo y control de versiones
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.git/
+.idea/
+.vscode/
+
+# Pruebas, secretos locales y base de datos en ejecución. La imagen solo copia pyproject.toml,
+# README.md y src/; estas reglas evitan además que ningún secreto llegue al contexto de build.
+# En .dockerignore un patrón sin `**/` solo afecta a la raíz del contexto, por eso los de
+# archivos sensibles lo llevan: cubren también lo que pudiera acabar dentro de src/.
+tests/
+**/config.yaml
+**/config.yaml.*
+**/config.*.yaml
+**/config.*.yml
+**/.env
+**/.env.*
+**/secrets/
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+data/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+**/*.log
+**/*.bak

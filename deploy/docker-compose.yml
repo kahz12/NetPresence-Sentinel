@@ -1,0 +1,37 @@
+services:
+  netpresence-sentinel:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: netpresence-sentinel
+    restart: unless-stopped
+    # Red del host imprescindible: el tráfico de descubrimiento L2 (ARP, DHCP y mDNS) no atraviesa
+    # el puente NAT aislado de Docker.
+    network_mode: host
+    # Arranca como root únicamente para que el ENTRYPOINT (setpriv) baje a UID/GID 1000 conservando
+    # NET_RAW y NET_ADMIN como capacidades ambient. Con `user: "1000:1000"` Docker no otorga
+    # capacidades efectivas al proceso y la apertura del socket raw de Scapy es rechazada.
+    user: "0:0"
+    read_only: true
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+      - SETUID  # Necesaria únicamente para cambiar de UID en setpriv; se descarta antes del demonio
+      - SETGID  # Necesaria únicamente para cambiar de GID en setpriv; se descarta antes del demonio
+    # Único almacenamiento volátil escribible sobre la raíz de solo lectura: aloja el archivo de
+    # heartbeat del HEALTHCHECK y la caché de Scapy (XDG_CACHE_HOME=/tmp).
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - ../config.yaml:/app/config.yaml:ro
+      - ../data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

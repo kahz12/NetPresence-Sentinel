@@ -1,0 +1,87 @@
+# NetPresence Sentinel - Plantilla de configuración (sin credenciales).
+# Copiar como config.yaml, ajustar los parámetros de la red local y validar antes de arrancar con:
+# `netpresence --config config.yaml --check-config`.
+
+network:
+  interface: "eth0"
+  subnet: "192.168.1.0/24"
+  gateway_ip: "192.168.1.1"
+  # Opcional: fija la MAC legítima del router para activar la detección anti-ARP spoofing y
+  # contabilizar el gateway como `infra` en las métricas en lugar de tratarlo como desconocido.
+  gateway_mac: "aa:bb:cc:dd:ee:01"
+  # Filtro BPF aplicado en kernel para capturar únicamente tráfico de descubrimiento L2/L3.
+  bpf_filter: "arp or (udp and (port 67 or port 68 or port 5353))"
+
+presence:
+  # Ciclo de histéresis de presencia: tras `inactivity_threshold_sec` sin tráfico, un dispositivo
+  # pasa en silencio de HOME a GRACE (Home Assistant sigue viéndolo presente). Durante GRACE el
+  # prober envía nudges unicast (UDP/5353 y ARP) cada `probe_interval_sec`; si agota la ventana de
+  # gracia sin responder, pasa a AWAY y se publica la ausencia.
+  inactivity_threshold_sec: 60
+  probe_interval_sec: 20
+  default_grace_period_sec: 240
+  iot_grace_period_sec: 90
+  # Barrido ARP suave sobre `network.subnet` para descubrir hosts silenciosos sin inundar la LAN.
+  sweep_enabled: true
+  sweep_interval_sec: 600
+  sweep_rate_pps: 10  # Límite máximo de solicitudes ARP por segundo durante cada barrido
+
+storage:
+  db_path: "data/netpresence.db"
+  retention_days: 30
+
+mqtt:
+  host: "192.168.1.10"
+  port: 1883
+  username: "mqtt_user"
+  password: "CHANGE_ME"
+  base_topic: "netpresence"
+  discovery_prefix: "homeassistant"
+
+telegram:
+  enabled: false
+  bot_token: ""
+  # Acepta texto o entero; los grupos utilizan identificadores negativos (p. ej. -1001234567890).
+  chat_id: ""
+  # Las alertas CRITICAL se notifican siempre. Esta lista añade tipos adicionales sea cual sea su
+  # severidad: NEW_DEVICE, IOT_OFFLINE, PORT_DRIFT, ARP_STORM o DNS_ANOMALY. En el primer arranque
+  # cada MAC ausente de `devices` genera un NEW_DEVICE (despachados a 1 mensaje/s por límite de API).
+  notify_event_types: ["NEW_DEVICE"]
+
+security:
+  detect_unknown_macs: true
+  port_drift_enabled: true
+  port_drift_interval_hours: 24
+  # Emite IOT_OFFLINE (WARNING) cuando un dispositivo con rol `iot` agota su gracia y pasa a AWAY.
+  iot_offline_alerts: true
+  # Tiempo mínimo que el sensor de problema permanece en ON en Home Assistant tras la última alerta.
+  alert_hold_sec: 300
+  monitored_iot_ports: [22, 23, 80, 443, 554, 6668, 8080]
+
+dns:
+  enabled: false
+  # Proveedores soportados: `adguard`, `pihole` (API v6 con sesión) o `pihole_v5` (API clásica).
+  provider: "adguard"
+  base_url: "http://192.168.1.2:3000"
+  username: "admin"
+  password: "CHANGE_ME"
+  poll_interval_sec: 60
+  query_limit: 200
+  learning_period_hours: 24
+
+devices:
+  - mac: "aa:bb:cc:dd:ee:10"
+    slug: "phone_primary"
+    name: "Teléfono Principal"
+    role: "person"
+    grace_period_sec: 300
+
+  - mac: "aa:bb:cc:dd:ee:20"
+    slug: "cam_living_room"
+    name: "Cámara Sala"
+    role: "iot"
+
+  - mac: "aa:bb:cc:dd:ee:30"
+    slug: "home_server"
+    name: "Servidor Local"
+    role: "infra"

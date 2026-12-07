@@ -1,0 +1,53 @@
+[Unit]
+Description=NetPresence Sentinel LAN Presence and IoT Security Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netpresence
+Group=netpresence
+WorkingDirectory=/opt/netpresence-sentinel
+# Redirige la caché de Scapy al /tmp privado (PrivateTmp=true) dado que ProtectSystem=strict monta
+# el resto del sistema de archivos en solo lectura.
+Environment="XDG_CACHE_HOME=/tmp"
+ExecStart=/opt/netpresence-sentinel/.venv/bin/netpresence --config /opt/netpresence-sentinel/config.yaml
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Mínimo privilegio: concede únicamente las capacidades de sockets raw para captura BPF y sondeo L2.
+# Se omiten deliberadamente PrivateUsers=true (aislaría el servicio en un user namespace donde
+# CAP_NET_RAW pierde validez sobre las interfaces de red del host) y ProcSubset=pid (ocultaría
+# /proc/net, que Scapy lee al resolver interfaces y tablas de enrutamiento).
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectProc=invisible
+# AF_PACKET permite captura e inyección L2; AF_NETLINK habilita la consulta de interfaces y rutas.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation
+RemoveIPC=true
+UMask=0077
+ReadWritePaths=/opt/netpresence-sentinel/data
+
+[Install]
+WantedBy=multi-user.target

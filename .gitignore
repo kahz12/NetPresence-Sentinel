@@ -1,0 +1,67 @@
+# Artefactos de compilación y empaquetado de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Entornos virtuales locales
+.venv/
+venv/
+
+# Cachés de herramientas de análisis estático, pruebas y cobertura
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Configuración local con credenciales (token de Telegram, contraseñas MQTT y DNS), incluidas
+# sus variantes y copias. Solo se versiona config.example.yaml como plantilla de referencia.
+config.yaml
+config.yaml.*
+config.*.yaml
+config.*.yml
+!config.example.yaml
+
+# Material criptográfico y variables de entorno locales
+.env
+.env.*
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Bases de datos SQLite y archivos auxiliares WAL/SHM en cualquier ruta: contienen el inventario
+# real de direcciones MAC, IPs y nombres de equipo de la LAN. De data/ únicamente se versiona
+# .gitkeep para preservar el directorio vacío en el repositorio.
+data/*
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Registros de ejecución y archivos de latido (heartbeat) generados en tiempo de ejecución
+*.log
+nohup.out
+*.heartbeat
+
+# Archivos temporales de editores, IDEs y sistema operativo
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.DS_Store

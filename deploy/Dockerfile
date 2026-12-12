@@ -8,8 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CACHE_HOME=/tmp
 
 # Se instala libpcap (con alternativa entre libpcap0.8t64 de la transición time_t de 64 bits en
-# Debian reciente y el nombre clásico libpcap0.8) junto a setpriv para bajar privilegios al iniciar.
+# Debian reciente y el nombre clásico libpcap0.8), ca-certificates para verificar brokers MQTT TLS
+# firmados por CAs públicas y setpriv para bajar privilegios al iniciar.
 RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && (apt-get install -y --no-install-recommends libpcap0.8t64 \
         || apt-get install -y --no-install-recommends libpcap0.8) \
     && (command -v setpriv >/dev/null 2>&1 \

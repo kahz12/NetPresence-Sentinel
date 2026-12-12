@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+import ssl
 from pathlib import Path
 from typing import Self
 
@@ -162,6 +163,9 @@ class MqttConfig(BaseModel):
     port: int = Field(default=1883, ge=1, le=65535)
     username: str | None = None
     password: str | None = None
+    tls_enabled: bool = False
+    ca_cert: Path | None = None
+    tls_insecure: bool = False
     base_topic: str = "netpresence"
     discovery_prefix: str = "homeassistant"
     client_id: str = Field(default="netpresence-sentinel", min_length=1)
@@ -179,6 +183,16 @@ class MqttConfig(BaseModel):
     def _validate_client_id(cls, value: str) -> str:
         return _validate_non_empty_str(value, "client_id")
 
+    @field_validator("ca_cert", mode="before")
+    @classmethod
+    def _normalize_ca_cert(cls, value: object) -> object:
+        # `Path("")` equivale a `Path(".")` (el directorio actual), así que una cadena vacía en
+        # YAML debe convertirse en `None` antes de que Pydantic la transforme en `Path`.
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
     @field_validator("base_topic")
     @classmethod
     def _validate_base_topic(cls, value: str) -> str:
@@ -193,6 +207,28 @@ class MqttConfig(BaseModel):
     def _validate_reconnect_bounds(self) -> Self:
         if self.reconnect_max_sec < self.reconnect_initial_sec:
             raise ValueError("reconnect_max_sec debe ser mayor o igual que reconnect_initial_sec")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_tls_settings(self) -> Self:
+        # Valida el PEM al arrancar para fallar de inmediato ante rutas ausentes, permisos de
+        # lectura insuficientes o archivos corruptos en vez de entrar en bucle de reconexión.
+        # `from None` impide que la cadena de excepciones cite contenido del archivo en los logs.
+        if self.tls_enabled and self.ca_cert is not None:
+            if not self.ca_cert.is_file():
+                raise ValueError(f"mqtt.ca_cert no existe o no es un archivo: {self.ca_cert}")
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.load_verify_locations(cafile=self.ca_cert)
+            except ssl.SSLError as exc:
+                raise ValueError(
+                    f"mqtt.ca_cert no contiene un certificado CA PEM válido ({self.ca_cert}): "
+                    f"{exc.reason or 'formato inválido'}"
+                ) from None
+            except OSError as exc:
+                raise ValueError(
+                    f"No se puede leer mqtt.ca_cert ({self.ca_cert}): {exc.strerror or exc}"
+                ) from None
         return self
 
 

@@ -361,6 +361,9 @@ networks, use a smaller subnet or `presence.sweep_enabled: false`.
 | `mqtt.port` | integer | `1883` | Broker port (1 to 65535). |
 | `mqtt.username` | text | not set | Broker user, if it requires authentication. |
 | `mqtt.password` | text | not set | Broker password. |
+| `mqtt.tls_enabled` | boolean | `false` | Enables TLS to the broker (also change `mqtt.port`, usually to `8883`). |
+| `mqtt.ca_cert` | path | not set | PEM certificate of the broker's CA (a private CA created with `openssl` or `step-ca`). If omitted, the system CAs are used. |
+| `mqtt.tls_insecure` | boolean | `false` | Disables hostname matching against the broker certificate while keeping CA verification. Use only for testing. |
 | `mqtt.base_topic` | text | `netpresence` | Prefix of all the daemon's own topics. `+` and `#` are not allowed. |
 | `mqtt.discovery_prefix` | text | `homeassistant` | Auto-Discovery prefix; must match Home Assistant's. |
 | `mqtt.client_id` | text | `netpresence-sentinel` | Client identifier. Must be unique on the broker. |
@@ -370,6 +373,13 @@ networks, use a smaller subnet or `presence.sweep_enabled: false`.
 
 The reconnection wait doubles after each failed attempt until it reaches
 `mqtt.reconnect_max_sec`.
+
+If the broker runs on another machine on the LAN, plain MQTT on port `1883` sends the MQTT password
+and presence states in clear text across the network. In Mosquitto you can enable a TLS listener on
+port `8883` (`cafile`, `certfile` and `keyfile`) using a private CA created with `openssl` or
+`step-ca`, then set `mqtt.tls_enabled: true`, `mqtt.port: 8883` and `mqtt.ca_cert` (in Docker,
+mount the PEM read-only, for example `../ca.crt:/app/ca.crt:ro`). Include the broker IP or DNS name
+in the certificate's `subjectAltName` so that `mqtt.tls_insecure` can stay `false`. See section 8.7 for the step-by-step setup.
 
 ### 4.6 telegram section
 
@@ -879,6 +889,72 @@ The examples use the syntax of Home Assistant 2024.10 and later. On earlier vers
 `trigger:` instead of `triggers:`, `platform: state` instead of `trigger: state`, `action:`
 instead of `actions:` and, inside each action, `service:` instead of `action:`.
 
+### 8.7 Encrypting MQTT with TLS
+
+If Mosquitto runs on another machine on the LAN, you can create a private CA with `openssl` on the
+broker host in three steps. Replace `192.168.1.10` with the broker's real IP address.
+
+**1. Create the private CA:**
+
+```bash
+mkdir -p ~/mqtt-ca && chmod 700 ~/mqtt-ca && cd ~/mqtt-ca
+openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 \
+  -keyout ca.key -out ca.crt -subj "/CN=Home MQTT CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+```
+
+The `basicConstraints` and `keyUsage` extensions ensure the CA also passes the strict X.509
+verification enabled in Python 3.13 and later (such as Home Assistant).
+
+**2. Create and sign the broker certificate.** The `subjectAltName` (SAN) is mandatory: without it,
+Python rejects the certificate even if the CA is trusted.
+
+```bash
+openssl req -new -nodes -newkey rsa:2048 -keyout server.key -out server.csr \
+  -subj "/CN=mqtt.local"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 825 -sha256 \
+  -extfile <(printf "subjectAltName=IP:192.168.1.10,DNS:mqtt.local")
+```
+
+**3. Configure Mosquitto** in `/etc/mosquitto/conf.d/tls.conf`:
+
+```text
+listener 8883
+cafile /etc/mosquitto/certs/ca.crt
+certfile /etc/mosquitto/certs/server.crt
+keyfile /etc/mosquitto/certs/server.key
+```
+
+Copy only `ca.crt`, `server.crt` and `server.key` to `/etc/mosquitto/certs/`, set ownership and
+permissions, and restart the broker:
+
+```bash
+sudo install -d -o mosquitto -g mosquitto -m 750 /etc/mosquitto/certs
+sudo cp ca.crt server.crt server.key /etc/mosquitto/certs/
+sudo chown -R mosquitto: /etc/mosquitto/certs
+sudo chmod 600 /etc/mosquitto/certs/server.key
+sudo systemctl restart mosquitto
+```
+
+**Test the TLS listener:**
+
+```bash
+mosquitto_sub -h 192.168.1.10 -p 8883 --cafile ca.crt -u USER -P PASS -t '#' -v
+```
+
+**Key handling and client rollout:**
+
+- `ca.key` is the master signing key: anyone with it can issue trusted certificates for your
+  network. Never copy it to git, `/etc/mosquitto/certs/` or Docker. Distribute only `ca.crt` to
+  clients (it is public).
+- In NetPresence Sentinel, copy `ca.crt`, set `mqtt.tls_enabled: true`, change `mqtt.port` to
+  `8883` and point `mqtt.ca_cert` to the file (in Docker, mount it as `../ca.crt:/app/ca.crt:ro`).
+- In Home Assistant's MQTT integration, provide the same `ca.crt` and switch the port to `8883`.
+- Once all clients connect over `8883`, close port `1883` or bind it to loopback only with
+  `listener 1883 127.0.0.1`.
+
 ---
 
 ## 9. Telegram alerts
@@ -1130,7 +1206,9 @@ No data leaves your network except the Telegram messages.
 - **Logs.** Tokens and passwords are removed from error messages before they are logged, and the
   HTTP libraries' logging is restricted so that URLs with credentials are never shown.
 - **MQTT broker.** Use a dedicated user with permissions only on `netpresence/#` and
-  `homeassistant/#`. If the broker runs on another machine, consider enabling TLS on the broker.
+  `homeassistant/#`. If the broker runs on another host on the LAN, encrypt the channel with
+  `mqtt.tls_enabled: true`, `mqtt.port: 8883` and `mqtt.ca_cert` to protect credentials and
+  presence states against sniffing or ARP spoofing.
 - **Exposure.** The daemon opens no listening port.
 
 ---
@@ -1148,6 +1226,7 @@ No data leaves your network except the Telegram messages.
 | `Dirección MAC duplicada` or `Slug duplicado` (duplicate MAC or slug) | Two identical `devices` entries | Remove the duplicate. |
 | `Input should be a valid string` | A password or token made only of digits, without quotes | Write it in quotes. |
 | `YAML inválido en ... (línea N, columna M)` (invalid YAML at line N, column M) | Syntax error: unclosed quote, wrong indentation or tabs | Check the indicated line. The message never quotes its content. |
+| `mqtt.ca_cert no existe` or `no contiene un certificado CA PEM válido` | Wrong path, missing read permissions or invalid PEM with `mqtt.tls_enabled: true` | Check the path, read permissions for UID 1000 or `netpresence`, and the `:ro` volume mount in Docker. |
 | `Error al iniciar captura BPF ... Operation not permitted` (capture start failed) | `CAP_NET_RAW` or `CAP_NET_ADMIN` missing | Use Docker Compose, the systemd unit or `setpriv` (section 3). |
 | `Error al iniciar captura BPF ... Interface '...' not found` | The interface does not exist | Check `network.interface` with `ip -br link`. |
 | `Permission denied` on `data/` | The service user cannot write | Docker: `sudo chown 1000:1000 data`. systemd: `sudo chown netpresence:netpresence data`. |
@@ -1180,6 +1259,7 @@ No data leaves your network except the Telegram messages.
 | Entities are `unavailable` | The daemon is stopped or disconnected from the broker | Check the daemon's logs and that the broker is running. |
 | Constant disconnections from the broker | Two clients with the same `client_id` | Use a different `mqtt.client_id` for each client. |
 | States do not update after restarting Home Assistant | The broker does not deliver the birth message | Check that Home Assistant publishes `homeassistant/status`; restart the daemon. |
+| `CERTIFICATE_VERIFY_FAILED` in the logs | `mqtt.ca_cert` missing for a private CA, or broker IP/hostname missing from the certificate SAN | Set `mqtt.ca_cert` to the CA PEM and include the IP or DNS name in `subjectAltName` (or use `mqtt.tls_insecure: true` for testing only). |
 
 ### 13.5 Telegram
 

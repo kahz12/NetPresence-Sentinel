@@ -35,6 +35,12 @@ mqtt:
   port: 1883
   username: "mqtt_user"
   password: "CHANGE_ME"
+  # Si el broker corre en otra máquina de la LAN, activa TLS (puerto habitual 8883 con listener TLS
+  # en Mosquitto) para cifrar credenciales y estados de presencia. Con una CA propia (openssl o
+  # step-ca), indica su certificado PEM en `ca_cert`; si se omite, se usan las CA del sistema.
+  tls_enabled: false
+  # ca_cert: "/etc/mosquitto/ca.crt"
+  tls_insecure: false
   base_topic: "netpresence"
   discovery_prefix: "homeassistant"
 

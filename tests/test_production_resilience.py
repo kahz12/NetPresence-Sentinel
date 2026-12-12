@@ -4,6 +4,8 @@ import asyncio
 import configparser
 import json
 import re
+import shutil
+import subprocess
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -590,3 +592,97 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
     # ocultaría /proc/net, que Scapy lee para resolver interfaces y rutas.
     assert "PrivateUsers" not in service
     assert "ProcSubset" not in service
+
+
+def test_gitignore_and_repository_sanitization_invariants() -> None:
+    """Verifica que secretos, certificados, capturas y bases locales queden ignorados y ausentes."""
+    root = Path(__file__).resolve().parent.parent
+    gitignore = (root / ".gitignore").read_text(encoding="utf-8")
+    dockerignore = (root / ".dockerignore").read_text(encoding="utf-8")
+
+    for pattern in (
+        "config.yaml",
+        "config.yml",
+        "docker-compose.override.yml",
+        ".env",
+        "certs/",
+        "mqtt-ca/",
+        "*.key",
+        "*.pem",
+        "*.crt",
+        "*.csr",
+        "*.srl",
+        "*.pcap",
+        "*.pcapng",
+        "data/*",
+    ):
+        assert pattern in gitignore
+
+    assert "!config.example.yaml" in gitignore
+    assert "!data/.gitkeep" in gitignore
+
+    for pattern in (
+        "**/config.yaml",
+        "**/config.yml",
+        "**/docker-compose.override.yml",
+        "**/.env",
+        "**/certs/",
+        "**/mqtt-ca/",
+        "**/*.key",
+        "**/*.pem",
+        "**/*.crt",
+        "**/*.csr",
+        "**/*.srl",
+        "**/*.pcap",
+        "**/*.pcapng",
+        "data/",
+    ):
+        assert pattern in dockerignore
+
+    if not (root / ".git").exists() or shutil.which("git") is None:
+        return
+
+    sensitive_samples = [
+        "config.yaml",
+        "config.yml",
+        "deploy/docker-compose.override.yml",
+        ".env.local",
+        "ca.key",
+        "ca.crt",
+        "server.pem",
+        "server.csr",
+        "ca.srl",
+        "certs/ca.crt",
+        "mqtt-ca/ca.key",
+        "data/netpresence.db",
+        "data/netpresence.db-wal",
+        "capture.pcap",
+        "capture.pcapng",
+    ]
+    ignored_proc = subprocess.run(
+        ["git", "check-ignore", "--", *sensitive_samples],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    ignored = set(ignored_proc.stdout.splitlines())
+    assert ignored == set(sensitive_samples)
+
+    # La plantilla y el marcador de directorio vacío deben seguir versionándose.
+    kept_proc = subprocess.run(
+        ["git", "check-ignore", "--", "config.example.yaml", "data/.gitkeep"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert kept_proc.stdout.splitlines() == []
+
+    # Ningún archivo versionado debe contener un bloque PEM de clave privada.
+    private_key_re = re.compile(r"-----" + r"BEGIN [A-Z ]*PRIVATE KEY" + r"-----")
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+    offenders = [
+        rel for rel in tracked if private_key_re.search((root / rel).read_text(encoding="utf-8"))
+    ]
+    assert offenders == []

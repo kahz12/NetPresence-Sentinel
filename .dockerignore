@@ -17,30 +17,62 @@ build/
 .github/
 .idea/
 .vscode/
+.claude/
+.cursor/
+.gemini/
+.aider*
 
-# Pruebas, secretos locales y base de datos en ejecución. La imagen solo copia pyproject.toml,
-# README.md y src/; estas reglas evitan además que ningún secreto llegue al contexto de build.
-# En .dockerignore un patrón sin `**/` solo afecta a la raíz del contexto, por eso los de
-# archivos sensibles lo llevan: cubren también lo que pudiera acabar dentro de src/.
+# Pruebas, secretos locales, certificados, capturas LAN y base de datos en ejecución. La imagen
+# solo copia `pyproject.toml`, `README.md` y `src/`; estas reglas evitan además que ningún archivo
+# sensible entre al contexto de build. En `.dockerignore` un patrón sin `**/` solo afecta a la raíz
+# del contexto, por eso los archivos sensibles llevan `**/` y cubren también cualquier subdirectorio.
 tests/
 **/config.yaml
+**/config.yml
 **/config.yaml.*
+**/config.yml.*
 **/config.*.yaml
 **/config.*.yml
+**/docker-compose.override.yml
+**/docker-compose.override.yaml
+**/compose.override.yml
+**/compose.override.yaml
 **/.env
 **/.env.*
 **/secrets/
+**/certs/
+**/mqtt-ca/
 **/*.key
 **/*.pem
+**/*.crt
+**/*.cer
+**/*.der
+**/*.csr
+**/*.srl
 **/*.p12
 **/*.pfx
+**/*.jks
+**/*.keystore
 **/id_rsa*
 **/id_ed25519*
+**/id_ecdsa*
 data/
 **/*.db
 **/*.db-wal
 **/*.db-shm
+**/*.db-journal
 **/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.sqlite-journal
 **/*.sqlite3
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+**/*.sqlite3-journal
+**/*.pcap
+**/*.pcapng
+**/*.cap
 **/*.log
+**/*.heartbeat
+**/*.pid
 **/*.bak

@@ -189,6 +189,7 @@ def test_check_config_cli_summary_and_exit_codes(
     out = capsys.readouterr().out
     assert out.startswith(f"Configuración válida: {valid}")
     assert "gateway_mac aa:bb:cc:dd:ee:01: anti-ARP spoofing activo" in out
+    assert "MQTT: 192.168.1.10:1883 (sin TLS," in out
     assert "Dispositivos: 2 (iot=1, person=1)" in out
     assert "Telegram: activado (CRITICAL + NEW_DEVICE)" in out
     assert "SUPERSECRETO" not in out
@@ -246,3 +247,96 @@ def test_config_errors_never_quote_secrets(tmp_path: Path, content: str, secret:
     assert secret not in message
     assert "123456789" not in message
     assert exc_info.value.__cause__ is None or secret not in str(exc_info.value.__cause__)
+
+
+def test_mqtt_tls_defaults_and_ca_cert_normalization(
+    tls_cert_files: dict[str, Path],
+) -> None:
+    """Verifica valores por defecto TLS y normalización de espacios/vacíos en `ca_cert`."""
+    default_cfg = MqttConfig()
+    assert default_cfg.tls_enabled is False
+    assert default_cfg.ca_cert is None
+    assert default_cfg.tls_insecure is False
+
+    assert MqttConfig.model_validate({"ca_cert": ""}).ca_cert is None
+    assert MqttConfig.model_validate({"ca_cert": "   "}).ca_cert is None
+
+    # Con TLS desactivado no se exige que la ruta de `ca_cert` exista en disco.
+    inactive = MqttConfig.model_validate(
+        {"tls_enabled": False, "ca_cert": "  /no/existe/ca.crt  ", "tls_insecure": True}
+    )
+    assert inactive.ca_cert == Path("/no/existe/ca.crt")
+    assert inactive.tls_insecure is True
+
+    ca_file = tls_cert_files["ca"]
+    active = MqttConfig.model_validate(
+        {"tls_enabled": True, "port": 8883, "ca_cert": f"  {ca_file}  "}
+    )
+    assert active.tls_enabled is True
+    assert active.ca_cert == ca_file
+    assert active.tls_insecure is False
+
+
+def test_mqtt_tls_ca_cert_fail_fast_validation_and_secret_redaction(tmp_path: Path) -> None:
+    """Rechaza `ca_cert` ausente, directorio o PEM inválido sin citar el contenido del archivo."""
+    missing = tmp_path / "missing-ca.crt"
+    with pytest.raises(ValidationError, match=r"mqtt\.ca_cert no existe"):
+        MqttConfig(tls_enabled=True, ca_cert=missing)
+
+    with pytest.raises(ValidationError, match=r"mqtt\.ca_cert no existe o no es un archivo"):
+        MqttConfig(tls_enabled=True, ca_cert=tmp_path)
+
+    bad_pem = tmp_path / "bad-ca.crt"
+    bad_pem.write_text("CLAVE_PRIVADA_SECRETA_NO_EXPONER", encoding="utf-8")
+    with pytest.raises(ValidationError, match="certificado CA PEM válido") as exc_info:
+        MqttConfig(tls_enabled=True, ca_cert=bad_pem)
+    assert "CLAVE_PRIVADA_SECRETA_NO_EXPONER" not in str(exc_info.value)
+
+
+@pytest.mark.usefixtures("restore_http_loggers")
+def test_check_config_reports_mqtt_tls_modes(
+    tmp_path: Path,
+    tls_cert_files: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--check-config` muestra si MQTT usa TLS, su `ca_cert` y si desactiva hostname check."""
+    from netpresence.main import cli
+
+    ca_file = tls_cert_files["ca"]
+
+    tls_cfg = tmp_path / "tls.yaml"
+    tls_cfg.write_text(
+        "\n".join(
+            [
+                "mqtt:",
+                "  host: 192.168.1.10",
+                "  port: 8883",
+                "  tls_enabled: true",
+                f"  ca_cert: '{ca_file.as_posix()}'",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cli(["--config", str(tls_cfg), "--check-config"])
+    out_tls = capsys.readouterr().out
+    assert f"MQTT: 192.168.1.10:8883 (TLS, ca_cert={ca_file}," in out_tls
+
+    insecure_cfg = tmp_path / "tls_insecure.yaml"
+    insecure_cfg.write_text(
+        "\n".join(
+            [
+                "mqtt:",
+                "  host: 192.168.1.10",
+                "  port: 8883",
+                "  tls_enabled: true",
+                "  tls_insecure: true",
+                f"  ca_cert: '{ca_file.as_posix()}'",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cli(["--config", str(insecure_cfg), "--check-config"])
+    out_insecure = capsys.readouterr().out
+    assert (
+        f"MQTT: 192.168.1.10:8883 (TLS sin verificar hostname, ca_cert={ca_file}," in out_insecure
+    )

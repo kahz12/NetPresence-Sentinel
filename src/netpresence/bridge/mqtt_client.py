@@ -246,6 +246,18 @@ def _declares_device(payload: str, identifier: str) -> bool:
 
 
 def _default_client_factory(config: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
+    """Construye el cliente `aiomqtt.Client` aplicando parámetros TLS solo cuando está activo."""
+    # `TLSParameters` delega la lectura del certificado al pool de hilos que `aiomqtt` usa al
+    # conectar (sin bloquear el event loop en reconexiones) y configura `PROTOCOL_TLS_CLIENT` con
+    # `CERT_REQUIRED` en paho-mqtt. Con TLS inactivo `tls_insecure` debe ser `None`: paho-mqtt
+    # lanza `ValueError` si recibe un booleano (incluso `False`) sin contexto SSL previo.
+    tls_params = (
+        aiomqtt.TLSParameters(
+            ca_certs=str(config.ca_cert) if config.ca_cert is not None else None,
+        )
+        if config.tls_enabled
+        else None
+    )
     return aiomqtt.Client(
         hostname=config.host,
         port=config.port,
@@ -254,6 +266,8 @@ def _default_client_factory(config: MqttConfig, will: aiomqtt.Will) -> MqttClien
         identifier=config.client_id,
         will=will,
         keepalive=config.keepalive_sec,
+        tls_params=tls_params,
+        tls_insecure=config.tls_insecure if config.tls_enabled else None,
     )
 
 
@@ -466,14 +480,23 @@ class MqttBridge:
         will = aiomqtt.Will(topic=self.status_topic, payload="offline", qos=1, retain=True)
         attempt = 0
 
+        if self._config.tls_enabled and self._config.tls_insecure:
+            logger.warning(
+                "MQTT TLS activo con tls_insecure=true: no se verificará el nombre del host del "
+                "certificado de %s:%d",
+                self._config.host,
+                self._config.port,
+            )
+
         while not stop_event.is_set():
             try:
                 client = self._client_factory(self._config, will)
                 async with client:
                     logger.info(
-                        "Conectado al broker MQTT %s:%d",
+                        "Conectado al broker MQTT %s:%d%s",
                         self._config.host,
                         self._config.port,
+                        " (TLS)" if self._config.tls_enabled else "",
                     )
                     attempt = 0
                     await client.subscribe(self.ha_status_topic, qos=1)

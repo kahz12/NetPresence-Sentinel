@@ -105,11 +105,17 @@ def describe_config(config: AppConfig, path: Path) -> str:
     dns = config.dns
     dns_text = f"{dns.provider} en {dns.base_url}" if dns.enabled else "desactivada"
     mqtt = config.mqtt
+    if mqtt.tls_enabled:
+        tls_text = "TLS sin verificar hostname" if mqtt.tls_insecure else "TLS"
+        if mqtt.ca_cert is not None:
+            tls_text = f"{tls_text}, ca_cert={mqtt.ca_cert}"
+    else:
+        tls_text = "sin TLS"
     return "\n".join(
         [
             f"Configuración válida: {path}",
             f"  Red: interfaz {network.interface}, subred {network.subnet}, gateway {gateway}",
-            f"  MQTT: {mqtt.host}:{mqtt.port} (base_topic={mqtt.base_topic}, "
+            f"  MQTT: {mqtt.host}:{mqtt.port} ({tls_text}, base_topic={mqtt.base_topic}, "
             f"discovery_prefix={mqtt.discovery_prefix}, client_id={mqtt.client_id})",
             f"  Dispositivos: {len(config.devices)} ({roles_text})",
             f"  Barrido suave: {sweep}",
@@ -142,11 +148,12 @@ async def run_daemon(
     """
     config = await asyncio.to_thread(load_config, config_path)
     logger.info(
-        "Iniciando NetPresence Sentinel v%s (iface=%s, broker=%s:%d, dispositivos=%d)",
+        "Iniciando NetPresence Sentinel v%s (iface=%s, broker=%s:%d%s, dispositivos=%d)",
         __version__,
         config.network.interface,
         config.mqtt.host,
         config.mqtt.port,
+        " TLS" if config.mqtt.tls_enabled else "",
         len(config.devices),
     )
 

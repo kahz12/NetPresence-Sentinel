@@ -3,6 +3,10 @@
 import asyncio
 import contextlib
 import json
+import logging
+import socket
+import ssl
+import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +21,7 @@ from scapy.layers.l2 import ARP, Ether
 from netpresence.bridge.mqtt_client import (
     MqttBridge,
     MqttClientProtocol,
+    _default_client_factory,
     build_discovery_envelopes,
     build_presence_envelope,
 )
@@ -773,3 +778,174 @@ async def test_run_daemon_security_alerts_end_to_end(
     stop_event.set()
     await asyncio.wait_for(daemon_task, timeout=1.0)
     assert client.published[-1] == ("netpresence/status", "offline", 1, True)
+
+
+def _run_tls_handshake(
+    client_ctx: ssl.SSLContext,
+    server_ctx: ssl.SSLContext,
+    server_hostname: str,
+) -> None:
+    """Ejecuta un handshake TLS en memoria sobre `socket.socketpair` sin abrir puertos."""
+    srv_sock, cli_sock = socket.socketpair()
+
+    def _serve() -> None:
+        try:
+            with server_ctx.wrap_socket(srv_sock, server_side=True) as tls_srv:
+                tls_srv.recv(4)
+        except OSError:
+            pass
+        finally:
+            srv_sock.close()
+
+    server_thread = threading.Thread(target=_serve, daemon=True)
+    server_thread.start()
+    try:
+        with client_ctx.wrap_socket(cli_sock, server_hostname=server_hostname) as tls_cli:
+            tls_cli.sendall(b"ping")
+    finally:
+        cli_sock.close()
+        server_thread.join(timeout=2.0)
+
+
+async def test_default_client_factory_plain_tcp_skips_tls_params(
+    tls_cert_files: dict[str, Path],
+) -> None:
+    """Con `tls_enabled=False` no configura TLS ni pasa `tls_insecure` (evita ValueError)."""
+    cfg = MqttConfig(
+        host="127.0.0.1",
+        port=1883,
+        tls_enabled=False,
+        ca_cert=tls_cert_files["ca"],
+        tls_insecure=True,
+    )
+    will = aiomqtt.Will(topic="netpresence/status", payload="offline", qos=1, retain=True)
+    client = _default_client_factory(cfg, will)
+    assert isinstance(client, aiomqtt.Client)
+    assert client._tls_params is None
+    assert client._tls_insecure is None
+
+    # Ejercita `_set_tls_params` directamente porque paho-mqtt rechaza con `ValueError`
+    # cualquier valor booleano de `tls_insecure` cuando no existe un contexto SSL previo.
+    client._set_tls_params()
+    assert client._client._ssl_context is None
+
+
+async def test_default_client_factory_tls_handshakes(
+    tls_cert_files: dict[str, Path],
+) -> None:
+    """Verifica TLS con CA del sistema, CA propia, hostname check y rechazo de CA atacante."""
+    will = aiomqtt.Will(topic="netpresence/status", payload="offline", qos=1, retain=True)
+
+    # TLS con CA del sistema (`ca_cert=None`): verifica certificado y hostname por defecto.
+    sys_cfg = MqttConfig(host="broker.example", port=8883, tls_enabled=True)
+    sys_client = _default_client_factory(sys_cfg, will)
+    assert isinstance(sys_client, aiomqtt.Client)
+    assert sys_client._tls_params == aiomqtt.TLSParameters(ca_certs=None)
+    assert sys_client._tls_insecure is False
+    sys_client._set_tls_params()
+    sys_ctx = sys_client._client._ssl_context
+    assert sys_ctx is not None
+    assert sys_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert sys_ctx.check_hostname is True
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(
+        certfile=tls_cert_files["server_cert"],
+        keyfile=tls_cert_files["server_key"],
+    )
+
+    def _build_client_ctx(host: str, ca: Path, *, insecure: bool) -> ssl.SSLContext:
+        cfg = MqttConfig(
+            host=host,
+            port=8883,
+            tls_enabled=True,
+            ca_cert=ca,
+            tls_insecure=insecure,
+        )
+        client = _default_client_factory(cfg, will)
+        assert isinstance(client, aiomqtt.Client)
+        assert client._tls_params == aiomqtt.TLSParameters(ca_certs=str(ca))
+        assert client._tls_insecure is insecure
+        client._set_tls_params()
+        ctx = client._client._ssl_context
+        assert ctx is not None
+        return ctx
+
+    # Con certificado firmado por la CA configurada y un host presente como IP o DNS en
+    # `subjectAltName`, el handshake prospera con la verificación de identidad estricta.
+    _run_tls_handshake(
+        _build_client_ctx("127.0.0.1", tls_cert_files["ca"], insecure=False),
+        server_ctx,
+        "127.0.0.1",
+    )
+    _run_tls_handshake(
+        _build_client_ctx("mosquitto.lan", tls_cert_files["ca"], insecure=False),
+        server_ctx,
+        "mosquitto.lan",
+    )
+
+    # Un host ausente de `subjectAltName` se rechaza con `tls_insecure=False` aunque la firma
+    # criptográfica de la CA sea válida.
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _run_tls_handshake(
+            _build_client_ctx("192.168.1.10", tls_cert_files["ca"], insecure=False),
+            server_ctx,
+            "192.168.1.10",
+        )
+
+    # `tls_insecure=True` desactiva únicamente `check_hostname`, permitiendo conectar cuando el
+    # nombre o la IP no coinciden con el SAN pero el certificado sí procede de la CA esperada.
+    _run_tls_handshake(
+        _build_client_ctx("192.168.1.10", tls_cert_files["ca"], insecure=True),
+        server_ctx,
+        "192.168.1.10",
+    )
+
+    # La verificación de firma contra la CA (`CERT_REQUIRED`) permanece activa incluso con
+    # `tls_insecure=True`, de modo que un certificado emitido por otra autoridad se rechaza.
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _run_tls_handshake(
+            _build_client_ctx("192.168.1.10", tls_cert_files["other_ca"], insecure=True),
+            server_ctx,
+            "192.168.1.10",
+        )
+
+
+async def test_connect_and_run_logs_tls_status_and_insecure_warning(
+    tls_cert_files: dict[str, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Al conectar con TLS registra `(TLS)` y advierte una vez si `tls_insecure=true`."""
+    created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
+
+    def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
+        client = FakeMqttClient(will)
+        created.put_nowait(client)
+        return client
+
+    cfg = MqttConfig(
+        host="192.168.1.10",
+        port=8883,
+        tls_enabled=True,
+        ca_cert=tls_cert_files["ca"],
+        tls_insecure=True,
+    )
+    bridge = MqttBridge(cfg, devices=_sample_devices(), client_factory=factory)
+    stop_event = asyncio.Event()
+
+    with caplog.at_level(logging.INFO, logger="netpresence.bridge.mqtt_client"):
+        runner = asyncio.create_task(bridge.connect_and_run(stop_event))
+        client = await asyncio.wait_for(created.get(), timeout=1.0)
+        await asyncio.wait_for(client.online_published.get(), timeout=1.0)
+        stop_event.set()
+        await asyncio.wait_for(runner, timeout=1.0)
+
+    assert any(
+        record.levelno == logging.WARNING and "tls_insecure=true" in record.message
+        for record in caplog.records
+    )
+    assert any(
+        record.levelno == logging.INFO
+        and "Conectado al broker MQTT 192.168.1.10:8883 (TLS)" in record.message
+        for record in caplog.records
+    )

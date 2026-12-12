@@ -21,27 +21,46 @@ htmlcov/
 .nox/
 
 # Configuración local con credenciales (token de Telegram, contraseñas MQTT y DNS), incluidas
-# sus variantes y copias. Solo se versiona config.example.yaml como plantilla de referencia.
+# sus variantes, copias y sobrescrituras de Docker Compose. Solo se versiona `config.example.yaml`.
 config.yaml
+config.yml
 config.yaml.*
+config.yml.*
 config.*.yaml
 config.*.yml
 !config.example.yaml
+!config.example.yml
+docker-compose.override.yml
+docker-compose.override.yaml
+compose.override.yml
+compose.override.yaml
 
-# Material criptográfico y variables de entorno locales
+# Material criptográfico, certificados de CA privadas y variables de entorno locales.
+# Incluye claves, certificados, solicitudes CSR y archivos de serie `.srl` creados por OpenSSL.
 .env
 .env.*
+!.env.example
 secrets/
+certs/
+mqtt-ca/
 *.key
 *.pem
+*.crt
+*.cer
+*.der
+*.csr
+*.srl
 *.p12
 *.pfx
+*.jks
+*.keystore
 id_rsa*
 id_ed25519*
+id_ecdsa*
 
-# Bases de datos SQLite y archivos auxiliares WAL/SHM en cualquier ruta: contienen el inventario
-# real de direcciones MAC, IPs y nombres de equipo de la LAN. De data/ únicamente se versiona
-# .gitkeep para preservar el directorio vacío en el repositorio.
+# Bases de datos SQLite (con diarios WAL/SHM en cualquier ruta) y capturas de tráfico LAN:
+# contienen el inventario real de direcciones MAC, IPs, hostnames y paquetes de la red local.
+# De `data/` únicamente se versiona `.gitkeep` para preservar el directorio vacío en el repositorio.
 data/*
 !data/.gitkeep
 *.db
@@ -49,14 +68,24 @@ data/*
 *.db-shm
 *.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.pcap
+*.pcapng
+*.cap
 
-# Registros de ejecución y archivos de latido (heartbeat) generados en tiempo de ejecución
+# Registros de ejecución, archivos PID y archivos de latido (heartbeat) generados en ejecución
 *.log
 nohup.out
 *.heartbeat
+*.pid
 
-# Archivos temporales de editores, IDEs y sistema operativo
+# Archivos temporales de editores, asistentes locales, IDEs y sistema operativo
 *.bak
 *.orig
 *.swp
@@ -64,4 +93,9 @@ nohup.out
 *~
 .idea/
 .vscode/
+.claude/
+.cursor/
+.gemini/
+.aider*
 .DS_Store
+Thumbs.db

@@ -29,6 +29,8 @@ services:
       - /tmp:rw,noexec,nosuid,size=16m
     volumes:
       - ../config.yaml:/app/config.yaml:ro
+      # Si `mqtt.ca_cert` referencia una CA propia, monta también su PEM en solo lectura
+      # (p. ej. `- ../ca.crt:/app/ca.crt:ro`).
       - ../data:/app/data
     logging:
       driver: json-file

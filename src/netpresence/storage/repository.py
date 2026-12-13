@@ -412,6 +412,21 @@ class DeviceRepository:
         await conn.commit()
         return int(cursor.rowcount) if cursor.rowcount is not None and cursor.rowcount > 0 else 0
 
+    async def delete_untrusted_devices(self, macs: Collection[str]) -> int:
+        """Elimina de `devices` las MACs indicadas, solo si su rol persistido es `untrusted`."""
+        conn = self._require_conn()
+        normalized = sorted({normalize_mac(mac) for mac in macs})
+        cursor = await conn.execute(
+            """
+            DELETE FROM devices
+            WHERE role = 'untrusted'
+              AND mac IN (SELECT value FROM json_each(?))
+            """,
+            (json.dumps(normalized),),
+        )
+        await conn.commit()
+        return int(cursor.rowcount) if cursor.rowcount is not None and cursor.rowcount > 0 else 0
+
     async def get_iot_dns_baseline(self, mac: str) -> tuple[float | None, set[str]]:
         """Obtiene `(baseline_started_at, known_domains)` desde `iot_dns_baseline`."""
         conn = self._require_conn()

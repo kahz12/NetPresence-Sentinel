@@ -18,6 +18,7 @@ from netpresence.ingestor.prober import ActiveProber
 from netpresence.ingestor.sniffer import (
     PacketSniffer,
     SnifferBackendProtocol,
+    _resolve_interface_ip,
     _resolve_interface_mac,
     parse_packet,
 )
@@ -213,6 +214,48 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert parse_packet(bad_arp, now=105.0) is None
 
 
+def test_parse_packet_keeps_both_macs_of_an_arp_frame() -> None:
+    """El evento conserva la MAC del ARP y la de la trama, y señala cuándo difieren."""
+    arp = ARP(op=2, hwsrc="AA:BB:CC:DD:EE:10", psrc="192.168.1.50", pdst="192.168.1.1")
+
+    def parse(packet: Any) -> NetworkEvent:
+        event = parse_packet(packet, now=100.0)
+        assert event is not None
+        return event
+
+    coherent = parse(Ether(bytes(Ether(src="aa:bb:cc:dd:ee:10") / arp)))
+    assert (coherent.mac, coherent.frame_mac) == ("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:10")
+    assert coherent.arp_mac_mismatch is False
+
+    forged = parse(Ether(bytes(Ether(src="DE:AD:BE:EF:00:01") / arp)))
+    assert (forged.mac, forged.frame_mac) == ("aa:bb:cc:dd:ee:10", "de:ad:be:ef:00:01")
+    assert forged.arp_mac_mismatch is True
+
+    # Sin cabecera Ethernet no hay con qué comparar.
+    bare = parse(arp)
+    assert bare.frame_mac is None
+    assert bare.arp_mac_mismatch is False
+
+
+async def test_host_binding_reports_current_interface_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`host_binding` consulta la IP en cada llamada y omite interfaces sin MAC o sin IP."""
+    addresses: list[str | None] = ["192.168.1.5", "192.168.1.6", None]
+    monkeypatch.setattr(
+        "netpresence.ingestor.sniffer._resolve_interface_ip",
+        lambda _interface: addresses.pop(0),
+    )
+    queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
+    sniffer = PacketSniffer(NetworkConfig(), queue, interface_mac="AA-BB-CC-00-00-05")
+    assert sniffer.host_binding() == ("192.168.1.5", "aa:bb:cc:00:00:05")
+    assert sniffer.host_binding() == ("192.168.1.6", "aa:bb:cc:00:00:05")
+    assert sniffer.host_binding() is None
+
+    # Sin MAC conocida (captura aún sin iniciar) ni siquiera se consulta la dirección.
+    assert PacketSniffer(NetworkConfig(), queue).host_binding() is None
+
+
 async def test_packet_sniffer_threadsafe_handoff_and_startup_error() -> None:
     """Comprueba la entrega thread-safe desde Scapy y la propagación de fallos de permisos BPF."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
@@ -358,6 +401,8 @@ async def test_packet_sniffer_ignores_own_interface_mac() -> None:
     # Interfaces inexistentes o sin MAC (loopback) no filtran nada.
     assert _resolve_interface_mac("noexiste0") is None
     assert _resolve_interface_mac("lo") is None
+    assert _resolve_interface_ip("noexiste0") is None
+    assert _resolve_interface_ip("lo") is None
 
 
 async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:

@@ -86,8 +86,11 @@ def describe_config(config: AppConfig, path: Path) -> str:
     gateway = (
         f"{network.gateway_ip} (gateway_mac {network.gateway_mac}: anti-ARP spoofing activo)"
         if network.gateway_mac
-        else f"{network.gateway_ip} (sin gateway_mac: anti-ARP spoofing desactivado)"
+        else f"{network.gateway_ip} (sin gateway_mac: no se protege como IP fija)"
     )
+    static_ips = [device.slug for device in config.devices if device.static_ip is not None]
+    static_text = ", ".join(static_ips) or "ninguna en devices"
+    proxies = len(config.security.arp_proxy_macs)
     roles = Counter(device.role for device in config.devices)
     roles_text = ", ".join(f"{role}={count}" for role, count in sorted(roles.items())) or "ninguno"
     presence = config.presence
@@ -118,11 +121,13 @@ def describe_config(config: AppConfig, path: Path) -> str:
             f"  MQTT: {mqtt.host}:{mqtt.port} ({tls_text}, base_topic={mqtt.base_topic}, "
             f"discovery_prefix={mqtt.discovery_prefix}, client_id={mqtt.client_id})",
             f"  Dispositivos: {len(config.devices)} ({roles_text})",
+            f"  IP fijas protegidas: {static_text} (proxies ARP autorizados: {proxies})",
             f"  Barrido suave: {sweep}",
             f"  Telegram: {telegram_text}",
             f"  Correlación DNS: {dns_text}",
             f"  Base de datos: {config.storage.db_path} "
-            f"(retención {config.storage.retention_days} días)",
+            f"(retención: historial {config.storage.retention_days} días, "
+            f"desconocidos {config.storage.untrusted_retention_days} días)",
         ]
     )
 
@@ -227,6 +232,7 @@ async def run_daemon(
         await security_monitor.initialize()
         await state_engine.initialize()
         await sniffer.start()
+        security_monitor.set_host_binding_provider(sniffer.host_binding)
 
         async with asyncio.TaskGroup() as task_group:
             task_group.create_task(mqtt_bridge.connect_and_run(managed_stop))

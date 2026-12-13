@@ -22,7 +22,11 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
-    """Segundos de espera que pide Telegram en un HTTP 429 (`parameters.retry_after`)."""
+    """Segundos de espera que pide Telegram en un HTTP 429, o `None` si no los indica.
+
+    Se prefiere `parameters.retry_after` del cuerpo JSON; si no viene, se usa la cabecera
+    `Retry-After`.
+    """
     try:
         body = response.json()
     except ValueError:
@@ -62,7 +66,7 @@ def format_telegram_alert(alert: SecurityAlert) -> str:
 
 
 class TelegramNotifier:
-    """Envía alertas por Telegram cuando MQTT o Home Assistant puedan no estar activos.
+    """Envía alertas por Telegram sin depender de que MQTT o Home Assistant estén activos.
 
     `enqueue_alert` no bloquea: las alertas se envían desde `run`, de modo que un Telegram lento
     o inalcanzable nunca detiene la máquina de estados ni el resto del demonio. `run` envía como

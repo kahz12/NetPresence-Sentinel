@@ -29,7 +29,11 @@ logger = logging.getLogger(__name__)
 # transiciones y cambios de metadatos se persisten al instante; las marcas periódicas se vuelcan
 # como máximo cada 30 s y cualquier remanente se guarda en `flush_checkpoints`.
 _CHECKPOINT_INTERVAL_SEC = 30.0
-_PRUNE_INTERVAL_SEC = 86_400.0
+
+_SECONDS_PER_DAY = 86_400.0
+# Cadencia de la poda por retención en un demonio en marcha; `initialize` la ejecuta además en cada
+# arranque, de modo que los reinicios frecuentes no la posponen.
+_PRUNE_INTERVAL_SEC = _SECONDS_PER_DAY
 
 
 def _resolve_grace_period(
@@ -194,11 +198,7 @@ class StateEngine:
                 )
                 tracked.last_persisted_at = ts
 
-            retention_cutoff = current_time - (self._config.storage.retention_days * 86_400.0)
-            pruned = await self._repository.prune_events(older_than_ts=retention_cutoff)
-            self._last_pruned_at = current_time
-            if pruned > 0:
-                logger.info("Limpieza de events_log: %d registros expirados eliminados", pruned)
+            await self._prune_expired(current_time)
 
         if self._mqtt_bridge is not None:
             # Sintetiza las transiciones iniciales hacia MQTT: como `build_presence_envelope`
@@ -501,12 +501,58 @@ class StateEngine:
                     tracked.mac,
                 )
 
-        if self._repository is not None and (now - self._last_pruned_at) >= _PRUNE_INTERVAL_SEC:
-            retention_cutoff = now - (self._config.storage.retention_days * 86_400.0)
-            await self._repository.prune_events(older_than_ts=retention_cutoff)
-            self._last_pruned_at = now
+        if (now - self._last_pruned_at) >= _PRUNE_INTERVAL_SEC:
+            await self._prune_expired(now)
 
         return transitions
+
+    async def _prune_expired(self, now: float) -> None:
+        """Aplica la retención de `events_log` y de dispositivos `untrusted` (arranque y diaria)."""
+        if self._repository is not None:
+            cutoff = now - (self._config.storage.retention_days * _SECONDS_PER_DAY)
+            pruned = await self._repository.prune_events(older_than_ts=cutoff)
+            if pruned > 0:
+                logger.info("Limpieza de events_log: %d registros expirados eliminados", pruned)
+        evicted = await self._evict_stale_untrusted(now)
+        if evicted:
+            logger.info(
+                "Limpieza de dispositivos: %d untrusted sin actividad en %d días eliminados",
+                len(evicted),
+                self._config.storage.untrusted_retention_days,
+            )
+        self._last_pruned_at = now
+
+    async def _evict_stale_untrusted(self, now: float) -> list[str]:
+        """Olvida los `untrusted` en AWAY sin actividad en `untrusted_retention_days`.
+
+        Las MACs aleatorias de visitas y vecinos crecerían sin límite en un demonio 24/7. Nunca se
+        expulsan los dispositivos de config.yaml ni el gateway, que se sigue como `untrusted`
+        cuando no figura en `devices`. La lista se decide solo aquí y se aplica igual en SQLite,
+        en memoria y en SecurityMonitor: si una copia conservara la MAC, NEW_DEVICE no se
+        volvería a emitir al reaparecer.
+        """
+        cutoff = now - (self._config.storage.untrusted_retention_days * _SECONDS_PER_DAY)
+        gateway_mac = self._config.network.gateway_mac
+        stale = [
+            tracked.mac
+            for tracked in self._devices.values()
+            if (
+                tracked.role == "untrusted"
+                and tracked.state == PresenceState.AWAY
+                and tracked.last_seen < cutoff
+                and tracked.mac != gateway_mac
+            )
+        ]
+        if not stale:
+            return []
+
+        if self._repository is not None:
+            await self._repository.delete_untrusted_devices(stale)
+        for mac in stale:
+            del self._devices[mac]
+        if self._security_monitor is not None:
+            self._security_monitor.forget_macs(stale)
+        return stale
 
     async def flush_checkpoints(self) -> None:
         """Persiste en SQLite cualquier actualización reciente de `last_seen` pendiente."""

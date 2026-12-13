@@ -307,17 +307,17 @@ netpresence --config config.yaml --check-config
 ```
 
 The summary shows the interface, the subnet, whether gateway protection is active, the MQTT
-broker, the number of devices per role, the sweep, Telegram, DNS correlation and the database
-path. It never shows passwords or tokens.
+broker, the number of devices per role, the protected static IPs, the sweep, Telegram, DNS
+correlation and the database path. It never shows passwords or tokens.
 
 ### 4.2 network section
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `network.interface` | text | `eth0` | Interface used for capture and probing. List interfaces with `ip -br link`. |
-| `network.subnet` | IPv4 network (CIDR) | `192.168.1.0/24` | Local subnet covered by the soft sweep. It is normalized: `192.168.1.7/24` becomes `192.168.1.0/24`. |
+| `network.subnet` | IPv4 network (CIDR) | `192.168.1.0/24` | Local subnet covered by the soft sweep and watched for IP conflicts (section 7.2). It is normalized: `192.168.1.7/24` becomes `192.168.1.0/24`. |
 | `network.gateway_ip` | IPv4 | `192.168.1.1` | Router IP. Find it with `ip route show default`. |
-| `network.gateway_mac` | MAC | not set | The router's real MAC. Enables anti-ARP-spoofing protection, keeps the router from showing up as an intruder and counts it as `infra` in the metrics. |
+| `network.gateway_mac` | MAC | not set | The router's real MAC. Protects `gateway_ip` as a static IP against ARP spoofing, keeps the router from showing up as an intruder and counts it as `infra` in the metrics. |
 | `network.bpf_filter` | text | `arp or (udp and (port 67 or port 68 or port 5353))` | Capture BPF filter. It must keep including ARP, DHCP (67 and 68) and mDNS (5353). |
 
 To obtain `gateway_mac` reliably:
@@ -351,7 +351,8 @@ networks, use a smaller subnet or `presence.sweep_enabled: false`.
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `storage.db_path` | path | `data/netpresence.db` | SQLite database. Relative paths start at the working directory: `/app` in Docker and `/opt/netpresence-sentinel` with systemd. |
-| `storage.retention_days` | integer | `30` | Days of `events_log` history to keep. Devices and baselines never expire. |
+| `storage.retention_days` | integer | `30` | Days of `events_log` history to keep. Devices listed in `devices` and baselines never expire. |
+| `storage.untrusted_retention_days` | integer | `7` | Days without activity after which an `untrusted` device is forgotten. If it shows up later, it raises `NEW_DEVICE` again. To keep them longer, raise the value (for example, `365`). |
 
 ### 4.5 mqtt section
 
@@ -390,9 +391,9 @@ in the certificate's `subjectAltName` so that `mqtt.tls_insecure` can stay `fals
 | `telegram.chat_id` | text or number | empty | Destination chat, with or without quotes (a group's is negative). Required when `telegram.enabled` is `true`. |
 | `telegram.notify_event_types` | list | `[]` | Alert types that are also sent, whatever their severity. `CRITICAL` alerts are always sent. |
 
-Valid values for `telegram.notify_event_types`: `NEW_DEVICE`, `GATEWAY_SPOOF`, `IOT_OFFLINE`,
-`PORT_DRIFT`, `ARP_STORM` and `DNS_ANOMALY`. Duplicates are removed and a misspelled name prevents
-startup. See section 9.
+Valid values for `telegram.notify_event_types`: `NEW_DEVICE`, `IP_SPOOF`, `ARP_MAC_MISMATCH`,
+`IOT_OFFLINE`, `PORT_DRIFT`, `ARP_STORM` and `DNS_ANOMALY`. Duplicates are removed and a
+misspelled name prevents startup. See section 9.
 
 ### 4.7 security section
 
@@ -404,6 +405,7 @@ startup. See section 9.
 | `security.iot_offline_alerts` | boolean | `true` | Raises `IOT_OFFLINE` when an `iot` device goes `offline`. |
 | `security.alert_hold_sec` | integer | `300` | Seconds the problem sensor stays `ON` after the last alert (5 to 86400). |
 | `security.monitored_iot_ports` | list of integers | `[22, 23, 80, 443, 554, 6668, 8080]` | TCP ports audited on `iot` devices. |
+| `security.arp_proxy_macs` | list of MACs | `[]` | MACs allowed to speak on behalf of other machines: repeaters that rewrite frames, proxy ARP, or machines with two interfaces on the same network. They raise neither `ARP_MAC_MISMATCH` nor `IP_SPOOF`. |
 
 ### 4.8 dns section
 
@@ -433,6 +435,7 @@ Each item of the `devices` list describes a known device:
 | `devices[].name` | text | Yes | Name shown in Home Assistant. |
 | `devices[].role` | text | No (default `person`) | `person`, `iot` or `infra` (section 5.1). |
 | `devices[].grace_period_sec` | integer | No | Device-specific grace period; overrides the role's. |
+| `devices[].static_ip` | IPv4 | No | The device's static IP, inside `network.subnet` and not repeated. If another MAC claims it, `IP_SPOOF` is raised with `CRITICAL` severity. |
 
 ### 4.10 Complete example
 
@@ -455,6 +458,7 @@ presence:
 storage:
   db_path: "data/netpresence.db"
   retention_days: 30
+  untrusted_retention_days: 7
 
 mqtt:
   host: "192.168.1.10"
@@ -477,11 +481,18 @@ security:
   iot_offline_alerts: true
   alert_hold_sec: 300
   monitored_iot_ports: [22, 23, 80, 443, 554, 6668, 8080]
+  arp_proxy_macs: ["9c:53:22:00:00:30"]
 
 dns:
   enabled: false
 
 devices:
+  - mac: "b8:27:eb:00:00:05"
+    slug: "mqtt_broker"
+    name: "MQTT server"
+    role: "infra"
+    static_ip: "192.168.1.10"
+
   - mac: "4a:cd:b5:00:00:10"
     slug: "phone_ana"
     name: "Phone Ana"
@@ -510,7 +521,7 @@ devices:
 | `person` | Phones that tell whether someone is at home | `device_tracker` with `home` and `not_home` | None |
 | `iot` | Smart devices that should always be connected | Connectivity `binary_sensor` (`online` or `offline`) | `IOT_OFFLINE`, `PORT_DRIFT`, `DNS_ANOMALY` |
 | `infra` | Known machines that must not raise alerts: repeaters, servers, tablets that never leave home, other people's phones | Connectivity `binary_sensor` | None |
-| `untrusted` | Assigned automatically to every MAC not listed in `devices` | None | `NEW_DEVICE` the first time |
+| `untrusted` | Assigned automatically to every MAC not listed in `devices` | None | `NEW_DEVICE` the first time, and again if it reappears after being forgotten |
 
 Practical criteria:
 
@@ -550,7 +561,8 @@ so it works for presence.
 **Repeaters with MAC translation.** Some Wi-Fi repeaters in "universal extender" mode replace the
 MAC of clients connected through them with one derived from the repeater's MAC. If a device
 changes MAC depending on where in the house it is, that is the reason. Mesh systems and access
-points in AP or WDS mode keep the original MAC.
+points in AP or WDS mode keep the original MAC. If a repeater raises `ARP_MAC_MISMATCH` or
+`IP_SPOOF` alerts, add the MAC shown in the alert to `security.arp_proxy_macs`.
 
 ### 5.3 Slugs and names
 
@@ -687,7 +699,8 @@ As a result, rebooting the host or a power cut does not cause false departure no
 | Type | Severity | When it is raised | `details` fields |
 | :--- | :--- | :--- | :--- |
 | `NEW_DEVICE` | `WARNING` | A MAC that is neither in `devices` nor in the database appears for the first time | `is_randomized_mac`, `vendor`, `source`, `hostname` |
-| `GATEWAY_SPOOF` | `CRITICAL` | An ARP packet binds `gateway_ip` to a MAC other than `gateway_mac` | `expected_mac`, `spoofed_mac`, `gateway_ip`, `is_gratuitous_arp` |
+| `IP_SPOOF` | `CRITICAL` or `WARNING` | An ARP packet claims another machine's IP: a static IP (`CRITICAL`) or one its owner was using less than 60 seconds ago (`WARNING`) | `owner`, `expected_mac`, `spoofed_mac`, `reason`, `is_gratuitous_arp` |
+| `ARP_MAC_MISMATCH` | `WARNING` | The MAC declared inside an ARP packet differs from the one on the Ethernet frame that carries it | `arp_mac`, `frame_mac`, `frame_vendor`, `is_gratuitous_arp` |
 | `ARP_STORM` | `WARNING` | A single MAC sends 100 or more ARP packets within 10 seconds | `packet_count`, `window_sec` |
 | `PORT_DRIFT` | `WARNING` | The audit finds a newly opened port on an `iot` device | `new_ports`, `open_ports`, `baseline_ports` |
 | `IOT_OFFLINE` | `WARNING` | An `iot` device exhausts its grace period and goes `offline` | `slug`, `last_seen`, `offline_after_sec`, `grace_period_sec` |
@@ -698,18 +711,47 @@ Every alert also carries the MAC, the IP and the time.
 ### 7.2 Rule details
 
 **NEW_DEVICE.** Raised only once per MAC: the device is stored as `untrusted` in the database and
-never alerts again, even after the daemon restarts. The `vendor` field comes, offline, from the
-vendor (OUI) database bundled with Scapy; it is `null` for random MACs and recent vendors.
-`is_randomized_mac: true` usually indicates a phone or a laptop; `false`, hardware with a factory
-MAC (common in IoT). Disable it with `security.detect_unknown_macs: false`.
+does not alert again, even after the daemon restarts. The exception is a MAC with no activity for
+`storage.untrusted_retention_days` days (7 by default): the daemon forgets it and alerts again if
+it reappears. The gateway in `network.gateway_mac` is never forgotten. The `vendor` field comes,
+offline, from the vendor (OUI) database bundled with Scapy; it is `null` for random MACs and
+recent vendors. `is_randomized_mac: true` usually indicates a phone or a laptop; `false`, hardware
+with a factory MAC (common in IoT). Disable it with `security.detect_unknown_macs: false`.
 
 On the **first startup** every machine on the network that is not in `devices` raises
 `NEW_DEVICE`. Register your devices beforehand to avoid that burst.
 
-**GATEWAY_SPOOF.** Requires `network.gateway_mac`. If a machine answers for the router's IP with a
-different MAC, someone may be intercepting the network's traffic (ARP spoofing). It is the most
-serious alert and is always sent through Telegram when Telegram is enabled. A false positive
-almost always means that `gateway_mac` is wrong or that you replaced the router.
+**IP_SPOOF.** A machine that announces another machine's IP over ARP may be intercepting its
+traffic (ARP spoofing). The daemon keeps a table with the MAC that uses each IP and tells two
+cases apart in the `reason` field:
+
+- `static_ip` (`CRITICAL`): the IP is declared as static. That covers the router's, if you set
+  `network.gateway_mac`, and the one of every device with `static_ip`. It always alerts, no matter
+  how long the owner has been silent, and is sent through Telegram when Telegram is enabled. A false
+  positive almost always means that the configured MAC is wrong or that you replaced the machine.
+- `live_conflict` (`WARNING`): the IP is not declared, but its owner was active less than 60 seconds
+  ago. It is an address conflict or an impersonation. After that time it is taken as a normal DHCP
+  reassignment and the IP changes owner without an alert. `expected_mac` is whoever used the IP
+  before, which is not always the legitimate machine.
+
+Declare `static_ip` on the machines most worth impersonating: the MQTT broker, Home Assistant, the
+DNS server and the NAS. Reserve their IP on the router first so that it does not change. The IP of
+the machine running Sentinel is protected on its own as `live_conflict`, with `owner: sentinel`.
+
+Legitimate causes of `live_conflict`: a phone moving from the router to a repeater that translates
+MACs, a machine connected over cable and Wi-Fi at the same time, or an Apple TV or HomePod answering
+for a sleeping Mac. Add those MACs to `security.arp_proxy_macs`. Do not include any MAC you do not
+control: an allowed MAC can claim any IP without an alert, including the router's.
+
+**ARP_MAC_MISMATCH.** Every ARP packet carries the sender's MAC twice: on the Ethernet frame and
+inside the message. A normal machine writes the same one in both places. When they differ, usually
+someone crafted the packet with a tool, or a repeater rewrites its clients' frames. `frame_mac` is
+the MAC that sent the frame: if it is your repeater's, add it to `security.arp_proxy_macs`.
+
+**Scope of ARP detection.** On a switched network the daemon only sees broadcast ARP and ARP
+addressed to its own machine. It detects attacks that use broadcast and attacks aimed at itself,
+such as sitting between Sentinel and the broker. It does not see a forged ARP sent only to another
+machine, for example one sent to Home Assistant to impersonate a camera.
 
 **ARP_STORM.** A burst of ARP from a single MAC is usually a network scan (for example an
 inventory app or a compromised machine) or a faulty device. Only passively captured ARP counts.
@@ -731,8 +773,10 @@ last packet. Disable it with `security.iot_offline_alerts: false`.
 
 ### 7.3 Repeat suppression
 
-`GATEWAY_SPOOF`, `ARP_STORM` and `DNS_ANOMALY` do not repeat for the same MAC (or the same MAC and
-domain) within 60 seconds, so a continuous attack does not flood Home Assistant or Telegram.
+`IP_SPOOF`, `ARP_MAC_MISMATCH`, `ARP_STORM` and `DNS_ANOMALY` do not repeat within 60 seconds, so a
+continuous attack does not flood Home Assistant or Telegram. `ARP_STORM` is grouped by MAC,
+`IP_SPOOF` by MAC and claimed IP, `ARP_MAC_MISMATCH` by the frame's MAC and `DNS_ANOMALY` by MAC and
+domain.
 
 ### 7.4 Problem sensor in Home Assistant
 
@@ -997,7 +1041,7 @@ telegram:
   notify_event_types: ["NEW_DEVICE"]
 ```
 
-- `CRITICAL` alerts (`GATEWAY_SPOOF` and suspicious `DNS_ANOMALY`) are always sent.
+- `CRITICAL` alerts (`IP_SPOOF` on a static IP and suspicious `DNS_ANOMALY`) are always sent.
 - `notify_event_types` adds specific types whatever their severity. With `["NEW_DEVICE"]` you will
   receive a message every time an unknown device joins your network.
 
@@ -1174,8 +1218,10 @@ Or stop the daemon and copy the three files.
 every device that is not in `devices` will raise `NEW_DEVICE` again, and the port and DNS
 baselines will be learned again.
 
-**Retention.** At startup and then once a day, `events_log` records older than
-`storage.retention_days` are deleted.
+**Retention.** At startup and then once a day, the daemon deletes `events_log` records older than
+`storage.retention_days` and away `untrusted` devices with no activity for more than
+`storage.untrusted_retention_days` days. This keeps random MACs from visitors and neighbors from
+piling up. Devices listed in `devices`, the gateway and the baselines are always kept.
 
 ### 11.4 Traffic generated by the daemon
 
@@ -1246,7 +1292,9 @@ No data leaves your network except the Telegram messages.
 | :--- | :--- | :--- |
 | Many `NEW_DEVICE` at startup | First startup with unregistered devices | Register them in `devices` as `infra` or with their role. |
 | Repeated `NEW_DEVICE` from "the same" phone | Non-persistent random MAC | Use the per-network private MAC, or "Fixed" on iPhone. |
-| `GATEWAY_SPOOF` without an attack | Wrong `gateway_mac` or a new router | Verify the router's MAC (section 4.2). |
+| `IP_SPOOF` without an attack, with `reason: static_ip` | Wrong `gateway_mac` or `mac`, or a replaced machine | Verify the machine's MAC (sections 4.2 and 5.2). |
+| `IP_SPOOF` without an attack, with `reason: live_conflict` | Repeater that translates MACs, machine on cable and Wi-Fi at once, or duplicate IP | Fix the duplicate IP or add the MAC to `security.arp_proxy_macs` (section 7.2). |
+| `ARP_MAC_MISMATCH` every minute | Repeater that rewrites frames | Add `frame_mac` to `security.arp_proxy_macs`. |
 | Frequent `IOT_OFFLINE` from one device | Power saving or power cuts | Raise its `grace_period_sec` or register it as `infra`. |
 | `PORT_DRIFT` after updating a device | The firmware opened a new port | Verify it is legitimate; it will not alert again for that port. |
 | `ARP_STORM` from one of your own machines | A network scanning app | Find out which app is scanning. |

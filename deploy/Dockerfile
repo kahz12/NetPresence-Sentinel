@@ -1,8 +1,8 @@
 FROM python:3.12-slim
 
-# Se desactiva la escritura de bytecode y el buffering de stdout para obtener registros inmediatos.
-# XDG_CACHE_HOME apunta a /tmp porque el contenedor se ejecuta con raíz en solo lectura y Scapy
-# escribe allí su caché de protocolos/fabricantes sobre el tmpfs volátil.
+# El contenedor se ejecuta con la raíz en solo lectura: PYTHONDONTWRITEBYTECODE evita intentos de
+# escribir `__pycache__` y XDG_CACHE_HOME lleva la caché de protocolos y fabricantes de Scapy al
+# tmpfs de /tmp. PYTHONUNBUFFERED entrega cada registro a `docker logs` sin retenerlo en un búfer.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     XDG_CACHE_HOME=/tmp

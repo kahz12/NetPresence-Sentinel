@@ -6,8 +6,8 @@ network:
   interface: "eth0"
   subnet: "192.168.1.0/24"
   gateway_ip: "192.168.1.1"
-  # Opcional: fija la MAC legítima del router para activar la detección anti-ARP spoofing y
-  # contabilizar el gateway como `infra` en las métricas en lugar de tratarlo como desconocido.
+  # Opcional: fija la MAC legítima del router para proteger `gateway_ip` frente a ARP spoofing
+  # (IP_SPOOF) y contabilizarlo como `infra` en las métricas en lugar de tratarlo como desconocido.
   gateway_mac: "aa:bb:cc:dd:ee:01"
   # Filtro BPF aplicado en kernel para capturar únicamente tráfico de descubrimiento L2/L3.
   bpf_filter: "arp or (udp and (port 67 or port 68 or port 5353))"
@@ -28,7 +28,11 @@ presence:
 
 storage:
   db_path: "data/netpresence.db"
-  retention_days: 30
+  retention_days: 30  # Días de historial en `events_log`
+  # Días sin actividad tras los que se olvida una MAC desconocida (`untrusted`). Evita que las MACs
+  # aleatorias de visitas y vecinos se acumulen; si una reaparece después, vuelve a emitir
+  # NEW_DEVICE. Los dispositivos de `devices` y el gateway (`gateway_mac`) nunca caducan.
+  untrusted_retention_days: 7
 
 mqtt:
   host: "192.168.1.10"
@@ -50,8 +54,9 @@ telegram:
   # Acepta texto o entero; los grupos utilizan identificadores negativos (p. ej. -1001234567890).
   chat_id: ""
   # Las alertas CRITICAL se notifican siempre. Esta lista añade tipos adicionales sea cual sea su
-  # severidad: NEW_DEVICE, IOT_OFFLINE, PORT_DRIFT, ARP_STORM o DNS_ANOMALY. En el primer arranque
-  # cada MAC ausente de `devices` genera un NEW_DEVICE (despachados a 1 mensaje/s por límite de API).
+  # severidad: NEW_DEVICE, IP_SPOOF, ARP_MAC_MISMATCH, IOT_OFFLINE, PORT_DRIFT, ARP_STORM o
+  # DNS_ANOMALY. En el primer arranque cada MAC ausente de `devices` genera un NEW_DEVICE
+  # (despachados a 1 mensaje/s por límite de API).
   notify_event_types: ["NEW_DEVICE"]
 
 security:
@@ -63,6 +68,10 @@ security:
   # Tiempo mínimo que el sensor de problema permanece en ON en Home Assistant tras la última alerta.
   alert_hold_sec: 300
   monitored_iot_ports: [22, 23, 80, 443, 554, 6668, 8080]
+  # MACs autorizadas a hablar en nombre de otros equipos (repetidores Wi-Fi que reescriben tramas,
+  # proxy ARP o equipos con cable y Wi-Fi a la vez): no generan ARP_MAC_MISMATCH ni IP_SPOOF. Una
+  # MAC de esta lista puede reclamar cualquier IP sin alerta, así que incluye solo equipos propios.
+  arp_proxy_macs: []
 
 dns:
   enabled: false
@@ -91,3 +100,6 @@ devices:
     slug: "home_server"
     name: "Servidor Local"
     role: "infra"
+    # Opcional: IP fija (reservada en el router). Si otra MAC la reclama por ARP se emite IP_SPOOF
+    # CRITICAL. Recomendable para el broker MQTT, Home Assistant y el servidor DNS.
+    static_ip: "192.168.1.10"

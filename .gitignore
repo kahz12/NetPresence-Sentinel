@@ -85,7 +85,7 @@ nohup.out
 *.heartbeat
 *.pid
 
-# Archivos temporales de editores, asistentes locales, IDEs y sistema operativo
+# Copias temporales y configuración local de editores, herramientas de desarrollo y sistema operativo
 *.bak
 *.orig
 *.swp

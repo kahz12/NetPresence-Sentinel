@@ -12,6 +12,7 @@ from netpresence.config import (
     NetworkConfig,
     PresenceConfig,
     SecurityConfig,
+    StorageConfig,
     TelegramConfig,
     load_config,
 )
@@ -119,6 +120,43 @@ def test_fail_fast_validation_rules() -> None:
     with pytest.raises(ValidationError):
         SecurityConfig(alert_hold_sec=0)
 
+    with pytest.raises(ValidationError):
+        StorageConfig(untrusted_retention_days=0)
+
+
+def test_static_ip_and_arp_proxy_macs_validation() -> None:
+    """`static_ip` exige una IP de la subred, sin repetir y coherente con el gateway."""
+
+    def build(*devices: tuple[str, str, str], gateway_mac: str | None = None) -> AppConfig:
+        return AppConfig(
+            network=NetworkConfig(subnet="192.168.1.0/24", gateway_mac=gateway_mac),
+            devices=[
+                DeviceConfig(mac=mac, slug=slug, name=slug, static_ip=ip)
+                for mac, slug, ip in devices
+            ],
+        )
+
+    broker = ("aa:bb:cc:dd:ee:30", "broker", " 192.168.1.10 ")
+    router = ("aa:bb:cc:dd:ee:01", "router", "192.168.1.1")
+    assert [d.static_ip for d in build(broker, router).devices] == ["192.168.1.10", "192.168.1.1"]
+    assert build(router, gateway_mac="aa:bb:cc:dd:ee:01").devices[0].static_ip == "192.168.1.1"
+    blank = DeviceConfig(mac="aa:bb:cc:dd:ee:30", slug="broker", name="Broker", static_ip=" ")
+    assert blank.static_ip is None
+
+    with pytest.raises(ValidationError):
+        build(("aa:bb:cc:dd:ee:30", "broker", "192.168.1.300"))
+    with pytest.raises(ValidationError, match=r"no pertenece a network\.subnet"):
+        build(("aa:bb:cc:dd:ee:30", "broker", "192.168.11.10"))
+    with pytest.raises(ValidationError, match="repetida en 'broker' y 'hass'"):
+        build(broker, ("aa:bb:cc:dd:ee:31", "hass", "192.168.1.10"))
+    with pytest.raises(ValidationError, match=r"no coincide con network\.gateway_mac"):
+        build(router, gateway_mac="aa:bb:cc:dd:ee:99")
+
+    proxies = SecurityConfig(arp_proxy_macs=("9C-53-22-00-00-30", "9c:53:22:00:00:30"))
+    assert proxies.arp_proxy_macs == ("9c:53:22:00:00:30",)
+    with pytest.raises(ValidationError):
+        SecurityConfig(arp_proxy_macs=("repetidor",))
+
 
 def test_soft_sweep_subnet_size_limit() -> None:
     """El barrido suave rechaza subredes de más de 1024 hosts salvo que se desactive."""
@@ -180,7 +218,8 @@ def test_check_config_cli_summary_and_exit_codes(
                 "  notify_event_types: [NEW_DEVICE]",
                 "devices:",
                 "  - {mac: 'aa:bb:cc:dd:ee:10', slug: phone, name: Tel, role: person}",
-                "  - {mac: 'aa:bb:cc:dd:ee:20', slug: cam, name: Cam, role: iot}",
+                "  - {mac: 'aa:bb:cc:dd:ee:20', slug: cam, name: Cam, role: iot,",
+                "     static_ip: 192.168.1.60}",
             ]
         ),
         encoding="utf-8",
@@ -191,7 +230,9 @@ def test_check_config_cli_summary_and_exit_codes(
     assert "gateway_mac aa:bb:cc:dd:ee:01: anti-ARP spoofing activo" in out
     assert "MQTT: 192.168.1.10:1883 (sin TLS," in out
     assert "Dispositivos: 2 (iot=1, person=1)" in out
+    assert "IP fijas protegidas: cam (proxies ARP autorizados: 0)" in out
     assert "Telegram: activado (CRITICAL + NEW_DEVICE)" in out
+    assert "(retención: historial 30 días, desconocidos 7 días)" in out
     assert "SUPERSECRETO" not in out
     assert "TOKENSECRETO" not in out
 

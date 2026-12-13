@@ -18,9 +18,10 @@ logger = logging.getLogger(__name__)
 
 QueryConsumer = Callable[[Sequence[DnsQueryEntry]], Awaitable[Any]]
 
-# Códigos de estado de FTLDNS en Pi-hole v5 que corresponden a consultas permitidas o resueltas:
-# 2 (reenviada a upstream), 3 (respondida desde caché), 12/13/14 (reintento, validación DNSSEC o
-# reenvío en curso) y 17 (caché local/CNAME). El resto representa bloqueos por listas o reglas.
+# Códigos de estado de FTLDNS en Pi-hole v5 que corresponden a consultas permitidas: 2 (reenviada a
+# upstream), 3 (respondida desde caché), 12 (reintentada), 13 (reintento ignorado, habitual durante
+# la validación DNSSEC), 14 (ya reenviada) y 17 (respondida desde caché caducada). Cualquier otro
+# código se trata como bloqueo: listas, expresiones regulares, cadenas CNAME o dominios especiales.
 _PIHOLE_V5_ALLOWED_STATUSES = frozenset({2, 3, 12, 13, 14, 17})
 
 

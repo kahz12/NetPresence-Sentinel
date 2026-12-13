@@ -14,7 +14,8 @@ AlertSeverity = Literal["INFO", "WARNING", "CRITICAL"]
 DnsProvider = Literal["adguard", "pihole", "pihole_v5"]
 SecurityEventType = Literal[
     "NEW_DEVICE",
-    "GATEWAY_SPOOF",
+    "IP_SPOOF",
+    "ARP_MAC_MISMATCH",
     "IOT_OFFLINE",
     "PORT_DRIFT",
     "ARP_STORM",
@@ -59,7 +60,11 @@ class PresenceState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class NetworkEvent:
-    """Evento de red inmutable emitido por el sniffer o el prober hacia event_queue."""
+    """Evento de red inmutable emitido por el sniffer o el prober hacia event_queue.
+
+    `mac` identifica al dispositivo. En ARP es la MAC que declara el propio mensaje (`hwsrc`), y
+    `frame_mac` conserva la de origen de la trama Ethernet que lo transportó.
+    """
 
     timestamp: float
     mac: str
@@ -67,11 +72,23 @@ class NetworkEvent:
     source: EventSource = "arp"
     hostname: str | None = None
     is_gratuitous_arp: bool = False
+    frame_mac: str | None = None
 
     def __post_init__(self) -> None:
         # En dataclasses congeladas (`frozen=True`), `object.__setattr__` permite canonicalizar
         # campos al construir la instancia sin perder inmutabilidad entre hilos y corrutinas.
         object.__setattr__(self, "mac", normalize_mac(self.mac))
+        if self.frame_mac is not None:
+            object.__setattr__(self, "frame_mac", normalize_mac(self.frame_mac))
+
+    @property
+    def arp_mac_mismatch(self) -> bool:
+        """Indica si un ARP declara una MAC distinta de la que envió la trama.
+
+        Una pila de red normal escribe la misma en ambos sitios. Difieren en paquetes construidos a
+        mano y en algunos repetidores Wi-Fi que reescriben solo la cabecera Ethernet.
+        """
+        return self.source == "arp" and self.frame_mac is not None and self.frame_mac != self.mac
 
 
 @dataclass(frozen=True, slots=True)

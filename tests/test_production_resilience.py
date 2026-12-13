@@ -501,6 +501,126 @@ async def test_events_log_retention_pruning_and_security_window_cleanup(tmp_path
     assert monitor._last_alert_at == {}
 
 
+_DAY = 86_400.0
+_GATEWAY = "aa:bb:cc:dd:ee:01"
+_PHONE = "aa:bb:cc:dd:ee:10"
+_VISITOR = "02:aa:bb:cc:dd:01"
+_NEIGHBOR = "02:aa:bb:cc:dd:02"
+
+
+def _untrusted_retention_config(db_path: Path) -> AppConfig:
+    return AppConfig(
+        network=NetworkConfig(gateway_ip="192.168.1.1", gateway_mac=_GATEWAY),
+        storage=StorageConfig(db_path=db_path, untrusted_retention_days=7),
+        devices=[DeviceConfig(mac=_PHONE, slug="phone_primary", name="Teléfono", role="person")],
+    )
+
+
+async def test_stale_untrusted_are_evicted_daily_and_alert_again(tmp_path: Path) -> None:
+    """La poda diaria olvida visitas antiguas en RAM, SQLite y SecurityMonitor a la vez."""
+    start = 10_000_000.0
+    config = _untrusted_retention_config(tmp_path / "evict.db")
+    async with DeviceRepository(config.storage.db_path) as repo:
+        monitor = SecurityMonitor(config, repository=repo)
+        await monitor.initialize()
+        engine = StateEngine(config, asyncio.Queue(), repository=repo, security_monitor=monitor)
+        await engine.initialize(now=start)
+
+        async def see(mac: str, ts: float) -> None:
+            await engine.process_event(NetworkEvent(timestamp=ts, mac=mac, source="arp"))
+
+        async def new_device_alerts(mac: str) -> int:
+            return sum(
+                event["mac"] == mac and event["payload"].get("alert_type") == "NEW_DEVICE"
+                for event in await repo.list_recent_events(limit=1000)
+            )
+
+        for mac in (_GATEWAY, _PHONE, _VISITOR, _NEIGHBOR):
+            await see(mac, start)
+        await engine.evaluate_timeouts(start + 60.0)
+        await engine.evaluate_timeouts(start + 300.0)
+        assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
+
+        # El vecino sigue reapareciendo a diario; el resto no vuelve a verse.
+        for day in range(1, 8):
+            await see(_NEIGHBOR, start + day * _DAY)
+            await engine.evaluate_timeouts(start + day * _DAY)
+        # Siete días exactos: todavía dentro del plazo.
+        assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
+        assert await repo.get_device(_VISITOR) is not None
+
+        await engine.evaluate_timeouts(start + 8 * _DAY)
+        assert engine.get_device_state(_VISITOR) is None
+        assert await repo.get_device(_VISITOR) is None
+        assert _VISITOR not in monitor._known_macs
+
+        # Ni el dispositivo configurado, ni el gateway, ni el vecino activo se tocan.
+        assert set(engine._devices) == {_GATEWAY, _PHONE, _NEIGHBOR}
+        assert {record.mac for record in await repo.list_devices()} == set(engine._devices)
+        assert monitor._known_macs == set(engine._devices)
+
+        # Al volver, el visitante alerta otra vez (una sola); los conservados, no.
+        assert await new_device_alerts(_VISITOR) == 1
+        for mac in (_VISITOR, _VISITOR, _GATEWAY, _PHONE, _NEIGHBOR):
+            await see(mac, start + 8 * _DAY + 10.0)
+        assert await new_device_alerts(_VISITOR) == 2
+        assert await new_device_alerts(_NEIGHBOR) == 1
+        assert await new_device_alerts(_GATEWAY) == 0
+        assert await new_device_alerts(_PHONE) == 0
+
+
+async def test_stale_untrusted_are_evicted_at_startup(tmp_path: Path) -> None:
+    """Al arrancar se podan las filas heredadas, salvo las que se restauran en GRACE."""
+    now = 10_000_000.0
+    stale_ts = now - 30 * _DAY
+    config = _untrusted_retention_config(tmp_path / "inherited.db")
+    async with DeviceRepository(config.storage.db_path) as repo:
+        for index in range(50):
+            await repo.upsert_device(mac=f"02:00:00:00:00:{index:02x}", timestamp=stale_ts)
+        await repo.upsert_device(mac=_GATEWAY, timestamp=stale_ts)
+        await repo.upsert_device(
+            mac=_PHONE, timestamp=stale_ts, slug="phone_primary", role="person"
+        )
+        # Estaba presente al cortarse la luz: se verifica en GRACE antes de poder olvidarlo.
+        await repo.upsert_device(mac=_VISITOR, timestamp=stale_ts, state=PresenceState.HOME)
+
+        monitor = SecurityMonitor(config, repository=repo)
+        await monitor.initialize()
+        engine = StateEngine(config, asyncio.Queue(), repository=repo, security_monitor=monitor)
+        await engine.initialize(now=now)
+
+        expected = {_GATEWAY, _PHONE, _VISITOR}
+        assert set(engine._devices) == expected
+        assert {record.mac for record in await repo.list_devices()} == expected
+        assert monitor._known_macs == expected
+        assert engine.get_device_state(_VISITOR) == PresenceState.GRACE
+
+        # Agotada la gracia sin respuesta, la siguiente poda diaria sí lo elimina.
+        await engine.evaluate_timeouts(now + 240.0)
+        assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
+        await engine.evaluate_timeouts(now + _DAY)
+        assert engine.get_device_state(_VISITOR) is None
+        assert await repo.get_device(_VISITOR) is None
+
+
+async def test_untrusted_eviction_without_repository_and_role_guard(tmp_path: Path) -> None:
+    """La memoria se acota también sin SQLite, y el borrado nunca afecta a roles de confianza."""
+    start = 10_000_000.0
+    engine = StateEngine(_untrusted_retention_config(tmp_path / "unused.db"), asyncio.Queue())
+    await engine.process_event(NetworkEvent(timestamp=start, mac=_VISITOR, source="arp"))
+    await engine.evaluate_timeouts(start + 60.0)
+    await engine.evaluate_timeouts(start + 300.0)
+    await engine.evaluate_timeouts(start + 8 * _DAY)
+    assert set(engine._devices) == {_PHONE}
+
+    async with DeviceRepository(tmp_path / "guard.db") as repo:
+        await repo.upsert_device(mac=_PHONE, timestamp=start, slug="phone", role="person")
+        await repo.upsert_device(mac=_VISITOR, timestamp=start)
+        assert await repo.delete_untrusted_devices([]) == 0
+        assert await repo.delete_untrusted_devices([_PHONE, _VISITOR.upper()]) == 1
+        assert [record.mac for record in await repo.list_devices()] == [_PHONE]
+
+
 def test_deployment_manifests_least_privilege_invariants() -> None:
     """Verifica invariantes de mínimo privilegio en Docker, Compose, .dockerignore y systemd."""
     root = Path(__file__).resolve().parent.parent

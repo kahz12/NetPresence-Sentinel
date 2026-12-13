@@ -2,8 +2,11 @@
 
 import asyncio
 import contextlib
+import fcntl
 import ipaddress
 import logging
+import socket
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -26,6 +29,10 @@ DEFAULT_BPF_FILTER = "arp or (udp and (port 67 or port 68 or port 5353))"
 # Direcciones MAC que nunca identifican a un host real: nula (habitual en campos destino ARP) y
 # broadcast L2.
 _IGNORED_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+# Petición `ioctl` de Linux que devuelve la IPv4 de una interfaz y longitud útil de su nombre
+# (`IFNAMSIZ` menos el terminador nulo).
+_SIOCGIFADDR = 0x8915
+_IFNAME_MAX_BYTES = 15
 
 
 class SnifferBackendProtocol(Protocol):
@@ -66,6 +73,20 @@ def _resolve_interface_mac(interface: str) -> str | None:
         # excepciones. Sin MAC propia el sniffer simplemente no puede filtrar su propio tráfico.
         return None
     return _clean_mac(raw)
+
+
+def _resolve_interface_ip(interface: str) -> str | None:
+    """Obtiene la IPv4 actual de la interfaz o `None` si no existe o no tiene dirección."""
+    # Se consulta al kernel en cada llamada porque la tabla de interfaces de Scapy se carga una sola
+    # vez y no refleja un cambio de dirección posterior (p. ej. al renovar DHCP).
+    request = struct.pack("256s", interface.encode()[:_IFNAME_MAX_BYTES])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            reply = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, request)
+        except OSError:
+            return None
+    # `struct ifreq`: 16 bytes de nombre y un `sockaddr_in` cuya dirección empieza en el byte 4.
+    return _clean_ip(socket.inet_ntoa(reply[20:24]))
 
 
 def _clean_ip(raw: object) -> str | None:
@@ -139,9 +160,11 @@ def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | Non
 
     if packet.haslayer(ARP):
         arp = packet[ARP]
-        ether_src = packet[Ether].src if packet.haslayer(Ether) else None
-        raw_mac = arp.hwsrc or ether_src
-        mac = _clean_mac(raw_mac)
+        frame_mac = _clean_mac(packet[Ether].src) if packet.haslayer(Ether) else None
+        # La identidad del dispositivo es `hwsrc`: es lo que los demás equipos guardan en su caché
+        # ARP y se conserva aunque un repetidor reescriba la trama. La MAC de la trama viaja aparte
+        # para que SecurityMonitor pueda comparar ambas.
+        mac = _clean_mac(arp.hwsrc) if arp.hwsrc else frame_mac
         if mac is None:
             return None
         ip = _clean_ip(arp.psrc)
@@ -154,6 +177,7 @@ def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | Non
             source="arp",
             hostname=None,
             is_gratuitous_arp=is_gratuitous,
+            frame_mac=frame_mac,
         )
 
     if packet.haslayer(DHCP) and packet.haslayer(BOOTP):
@@ -268,6 +292,17 @@ class PacketSniffer:
         """Indica si el hilo de captura BPF está activo (lo usa el heartbeat de salud)."""
         return self._backend is not None and self._backend.running
 
+    def host_binding(self) -> tuple[str, str] | None:
+        """Par `(ip, mac)` actual de la interfaz de captura, o `None` si le falta alguno.
+
+        El propio host nunca aparece en `event_queue` porque su tráfico se descarta; este método
+        permite a SecurityMonitor proteger también su dirección.
+        """
+        if self._interface_mac is None:
+            return None
+        ip = _resolve_interface_ip(self._config.interface)
+        return (ip, self._interface_mac) if ip is not None else None
+
     async def start(self) -> None:
         """Inicia la captura pasiva con filtro BPF en un hilo dedicado."""
         if self._backend is not None and self._backend.running:
@@ -284,9 +319,9 @@ class PacketSniffer:
         self._backend = backend
         backend.start()
 
-        # `AsyncSniffer` abre el socket BPF dentro de su hilo secundario; esperar a `started_event`
-        # garantiza que cualquier fallo de permisos (`CAP_NET_RAW`) o de interfaz inexistente ya
-        # esté reflejado en `backend.exception` antes de dar el arranque por válido.
+        # `AsyncSniffer` abre el socket BPF en su hilo secundario y activa `started_event` solo si
+        # lo consigue. Sin `CAP_NET_RAW` o con una interfaz inexistente, el hilo termina sin
+        # activarlo: la espera vence al cabo de 1 s y la causa queda en `backend.exception`.
         await asyncio.to_thread(started_event.wait, 1.0)
         if backend.exception is not None:
             self._backend = None

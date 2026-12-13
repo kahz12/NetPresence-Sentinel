@@ -1,12 +1,14 @@
-"""Reglas defensivas Capa 2/3: MACs desconocidas, aleatorias, anti-ARP spoofing y port drift."""
+"""Reglas defensivas Capa 2/3: MACs desconocidas, suplantación de IP, ARP anómalo y port drift."""
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import math
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from netpresence.bridge.mqtt_client import MqttBridge
 from netpresence.bridge.notifier import TelegramNotifier
@@ -31,6 +33,16 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 
 PortScanner = Callable[[str, Sequence[int]], Awaitable[set[int]]]
 IotTargetsProvider = Callable[[], Sequence[IotScanTarget]]
+HostBindingProvider = Callable[[], tuple[str, str] | None]
+
+
+@dataclass(slots=True)
+class _IpOwner:
+    """MAC que usa una IP: declarada en config.yaml (`static`) o aprendida del tráfico ARP."""
+
+    mac: str
+    last_seen: float = 0.0
+    static: bool = False
 
 
 def _shannon_entropy(text: str) -> float:
@@ -139,7 +151,9 @@ class SecurityMonitor:
         notifier: TelegramNotifier | None = None,
         port_scanner: PortScanner | None = None,
         iot_targets_provider: IotTargetsProvider | None = None,
+        host_binding_provider: HostBindingProvider | None = None,
         alert_cooldown_sec: float = 60.0,
+        ip_conflict_window_sec: float = 60.0,
         arp_storm_threshold: int = 100,
         arp_storm_window_sec: float = 10.0,
         scan_check_interval_sec: float = 60.0,
@@ -152,7 +166,9 @@ class SecurityMonitor:
         self._notifier = notifier
         self._port_scanner: PortScanner = port_scanner or default_tcp_port_scanner
         self._iot_targets_provider = iot_targets_provider
+        self._host_binding_provider = host_binding_provider
         self._alert_cooldown_sec = alert_cooldown_sec
+        self._ip_conflict_window_sec = ip_conflict_window_sec
         self._arp_storm_threshold = arp_storm_threshold
         self._arp_storm_window_sec = arp_storm_window_sec
         self._scan_check_interval_sec = scan_check_interval_sec
@@ -163,6 +179,24 @@ class SecurityMonitor:
         self._known_macs: set[str] = {device.mac for device in config.devices}
         if config.network.gateway_mac is not None:
             self._known_macs.add(config.network.gateway_mac)
+
+        # Dueño de cada IP. Las entradas fijas (gateway y `static_ip`) son permanentes. Las
+        # aprendidas se limitan a `network.subnet`, lo que acota la tabla, y caducan tras
+        # `ip_conflict_window_sec` sin actividad para admitir los cambios de dirección por DHCP.
+        self._ip_owners: dict[str, _IpOwner] = {
+            device.static_ip: _IpOwner(mac=device.mac, static=True)
+            for device in config.devices
+            if device.static_ip is not None
+        }
+        self._owner_names: dict[str, str] = {device.mac: device.slug for device in config.devices}
+        if config.network.gateway_mac is not None:
+            self._ip_owners[config.network.gateway_ip] = _IpOwner(
+                mac=config.network.gateway_mac,
+                static=True,
+            )
+            self._owner_names.setdefault(config.network.gateway_mac, "gateway")
+        self._subnet = ipaddress.IPv4Network(config.network.subnet)
+        self._arp_proxy_macs = frozenset(config.security.arp_proxy_macs)
 
         self._last_alert_at: dict[tuple[str, str], float] = {}
         self._arp_timestamps: dict[str, deque[float]] = {}
@@ -175,6 +209,10 @@ class SecurityMonitor:
     def set_iot_targets_provider(self, provider: IotTargetsProvider) -> None:
         """Asocia el proveedor de dispositivos IoT en línea para el escaneo programado."""
         self._iot_targets_provider = provider
+
+    def set_host_binding_provider(self, provider: HostBindingProvider) -> None:
+        """Asocia el proveedor de la IP y la MAC del propio host, que el sniffer no reporta."""
+        self._host_binding_provider = provider
 
     async def initialize(self) -> None:
         """Hidrata MACs conocidas y timestamps de escaneos IoT previos desde SQLite."""
@@ -194,7 +232,7 @@ class SecurityMonitor:
         return True
 
     def prune_stale_state(self, now: float) -> None:
-        """Limpia ventanas deslizantes y cooldowns expirados para mantener RAM acotada 24/7."""
+        """Limpia ventanas, cooldowns y dueños de IP expirados para mantener RAM acotada 24/7."""
         arp_cutoff = now - self._arp_storm_window_sec
         for mac in list(self._arp_timestamps):
             window = self._arp_timestamps[mac]
@@ -207,6 +245,30 @@ class SecurityMonitor:
         for key in list(self._last_alert_at):
             if self._last_alert_at[key] < alert_cutoff:
                 del self._last_alert_at[key]
+
+        owner_cutoff = now - self._ip_conflict_window_sec
+        for ip, owner in list(self._ip_owners.items()):
+            if not owner.static and owner.last_seen < owner_cutoff:
+                del self._ip_owners[ip]
+
+    def refresh_host_binding(self, now: float) -> None:
+        """Registra al propio host como dueño activo de su IP actual.
+
+        Sentinel conoce su dirección de primera mano, de modo que sustituye a cualquier dueño
+        aprendido de la red. Solo prevalece una IP fija declarada en config.yaml.
+        """
+        binding = self._host_binding_provider() if self._host_binding_provider else None
+        if binding is None:
+            return
+        ip, mac = binding
+        self._owner_names.setdefault(mac, "sentinel")
+        owner = self._ip_owners.get(ip)
+        if owner is None or not owner.static:
+            self._ip_owners[ip] = _IpOwner(mac=mac, last_seen=now)
+
+    def forget_macs(self, macs: Iterable[str]) -> None:
+        """Olvida MACs expulsadas por StateEngine: si reaparecen, vuelven a emitir NEW_DEVICE."""
+        self._known_macs.difference_update(macs)
 
     async def _dispatch_alert(self, alert: SecurityAlert) -> None:
         if self._repository is not None:
@@ -253,40 +315,90 @@ class SecurityMonitor:
         )
         return True
 
+    def _is_forged_frame(self, event: NetworkEvent) -> bool:
+        return event.arp_mac_mismatch and event.frame_mac not in self._arp_proxy_macs
+
+    def _check_arp_mac_mismatch(self, event: NetworkEvent) -> SecurityAlert | None:
+        """Emite ARP_MAC_MISMATCH si la MAC declarada en el ARP no es la que envió la trama."""
+        if event.frame_mac is None or not self._is_forged_frame(event):
+            return None
+        # El cooldown se aplica al emisor de la trama: un repetidor que aún no figura en
+        # `arp_proxy_macs` da un aviso por minuto en total y no uno por cada cliente.
+        if not self._cooldown_ready("ARP_MAC_MISMATCH", event.frame_mac, event.timestamp):
+            return None
+        return SecurityAlert(
+            severity="WARNING",
+            event_type="ARP_MAC_MISMATCH",
+            mac=event.mac,
+            ip=event.ip,
+            details={
+                "arp_mac": event.mac,
+                "frame_mac": event.frame_mac,
+                "frame_vendor": lookup_vendor(event.frame_mac),
+                "is_gratuitous_arp": event.is_gratuitous_arp,
+            },
+            timestamp=event.timestamp,
+        )
+
+    def _check_ip_owner(self, event: NetworkEvent) -> SecurityAlert | None:
+        """Emite IP_SPOOF si un ARP reclama una IP que pertenece a otra MAC, y aprende dueños.
+
+        Hay dos casos: una IP fija declarada en config.yaml, que nunca cambia de dueño (CRITICAL),
+        y una IP aprendida cuyo dueño estaba activo hace menos de `ip_conflict_window_sec`
+        (WARNING: es un conflicto de direcciones o una suplantación). Si el dueño aprendido lleva
+        más tiempo callado, se asume una reasignación de DHCP y la IP cambia de manos en silencio.
+        """
+        if event.ip is None:
+            return None
+        owner = self._ip_owners.get(event.ip)
+        forged = self._is_forged_frame(event)
+        if owner is not None and owner.mac == event.mac:
+            if not forged:
+                owner.last_seen = max(owner.last_seen, event.timestamp)
+            return None
+
+        # Solo el ARP reclama una IP ante la red. Un DHCP REQUEST lleva la dirección que el cliente
+        # solicita, a menudo la última que tuvo, y el servidor puede negársela.
+        if event.source != "arp" or event.mac in self._arp_proxy_macs:
+            return None
+
+        if owner is None or (
+            not owner.static and (event.timestamp - owner.last_seen) >= self._ip_conflict_window_sec
+        ):
+            if not forged and ipaddress.IPv4Address(event.ip) in self._subnet:
+                self._ip_owners[event.ip] = _IpOwner(mac=event.mac, last_seen=event.timestamp)
+            return None
+
+        # La clave incluye la IP: un ataque de intermediario reclama con la misma MAC la dirección
+        # de sus dos víctimas y ambas deben alertar.
+        if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{event.ip}", event.timestamp):
+            return None
+        return SecurityAlert(
+            severity="CRITICAL" if owner.static else "WARNING",
+            event_type="IP_SPOOF",
+            mac=event.mac,
+            ip=event.ip,
+            details={
+                "owner": self._owner_names.get(owner.mac),
+                "expected_mac": owner.mac,
+                "spoofed_mac": event.mac,
+                "reason": "static_ip" if owner.static else "live_conflict",
+                "is_gratuitous_arp": event.is_gratuitous_arp,
+            },
+            timestamp=event.timestamp,
+        )
+
     async def inspect_event(self, event: NetworkEvent) -> list[SecurityAlert]:
         """Inspecciona un evento de red para detectar intrusos, spoofing y tormentas ARP."""
-        alerts: list[SecurityAlert] = []
-
-        # Anti-ARP spoofing del gateway: un ARP que asocia `gateway_ip` a una MAC distinta de la
-        # configurada indica que otro equipo intenta interceptar el tráfico de la red. Basta con
-        # el ARP capturado (`source == "arp"`): el sniffer recibe cualquier trama ARP de la
-        # interfaz, incluidas las respuestas a nuestros sondeos, así que también cubre ese caso.
-        gateway_mac = self._config.network.gateway_mac
-        if (
-            gateway_mac is not None
-            and event.source == "arp"
-            and event.ip == self._config.network.gateway_ip
-            and event.mac != gateway_mac
-            and self._cooldown_ready("GATEWAY_SPOOF", event.mac, event.timestamp)
-        ):
-            alerts.append(
-                SecurityAlert(
-                    severity="CRITICAL",
-                    event_type="GATEWAY_SPOOF",
-                    mac=event.mac,
-                    ip=event.ip,
-                    details={
-                        "gateway_ip": self._config.network.gateway_ip,
-                        "expected_mac": gateway_mac,
-                        "spoofed_mac": event.mac,
-                        "is_gratuitous_arp": event.is_gratuitous_arp,
-                    },
-                    timestamp=event.timestamp,
-                )
-            )
+        alerts: list[SecurityAlert] = [
+            alert
+            for alert in (self._check_arp_mac_mismatch(event), self._check_ip_owner(event))
+            if alert is not None
+        ]
 
         # Dispositivos desconocidos: la primera vez que aparece una MAC que no está en config.yaml
-        # ni en SQLite se registra como `untrusted` y se emite NEW_DEVICE una única vez. La caché
+        # ni en SQLite se registra como `untrusted` y se emite NEW_DEVICE una única vez, salvo que
+        # StateEngine la expulse por antigüedad (`forget_macs`) y reaparezca. La caché
         # `_known_macs` evita consultar SQLite en cada paquete de dispositivos ya vistos.
         if self._config.security.detect_unknown_macs and event.mac not in self._known_macs:
             existing = (
@@ -329,6 +441,8 @@ class SecurityMonitor:
         # ventana suele indicar un escaneo de la red o un equipo averiado. Solo cuenta el ARP
         # capturado: las respuestas al barrido suave son tráfico provocado por el propio demonio.
         if event.source == "arp":
+            # `run` ya poda este mapa cada `housekeeping_interval_sec`; el umbral lo acota también
+            # si entre dos pasadas aparece una ráfaga de MACs distintas (p. ej. un flood ARP).
             if len(self._arp_timestamps) > 256:
                 self.prune_stale_state(event.timestamp)
             window = self._arp_timestamps.setdefault(event.mac, deque())
@@ -486,7 +600,7 @@ class SecurityMonitor:
         suspicious_suffixes = self._config.dns.suspicious_suffixes
 
         for target, device_entries in grouped.values():
-            # Inspección en dos etapas por dispositivo IoT:
+            # Los dominios de cada dispositivo IoT se separan en dos grupos con trato distinto:
             # - Los dominios intrínsecamente sospechosos (túnel, sufijo de riesgo o DGA) emiten
             #   CRITICAL de inmediato incluso durante el aprendizaje y se excluyen de
             #   `benign_entries` para no contaminar nunca la línea base.
@@ -595,6 +709,7 @@ class SecurityMonitor:
         while not stop_event.is_set():
             now = self._clock()
             self.prune_stale_state(now)
+            self.refresh_host_binding(now)
             await self.clear_expired_alert(now)
             # Cadencia con reloj monotónico: un ajuste NTP no debe pausar ni duplicar escaneos.
             if port_drift_enabled and (

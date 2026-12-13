@@ -185,7 +185,7 @@ async def test_unknown_mac_emits_new_device_alert_once_and_persists_untrusted(
 async def test_gateway_arp_spoofing_emits_critical_alert_mqtt_and_telegram(
     tmp_path: Path,
 ) -> None:
-    """Valida alerta CRITICAL GATEWAY_SPOOF en MQTT y Telegram con cooldown anti-flood."""
+    """El gateway es una IP fija más: CRITICAL en MQTT y Telegram, con cooldown anti-flood."""
     sent_requests: list[tuple[str, dict[str, object]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -233,11 +233,13 @@ async def test_gateway_arp_spoofing_emits_critical_alert_mqtt_and_telegram(
             )
         )
         spoof_types = [alert.event_type for alert in spoof_alerts]
-        assert "GATEWAY_SPOOF" in spoof_types
-        critical = next(a for a in spoof_alerts if a.event_type == "GATEWAY_SPOOF")
+        assert "IP_SPOOF" in spoof_types
+        critical = next(a for a in spoof_alerts if a.event_type == "IP_SPOOF")
         assert critical.severity == "CRITICAL"
         assert critical.details["expected_mac"] == "aa:bb:cc:dd:ee:01"
         assert critical.details["spoofed_mac"] == attacker_mac
+        assert critical.details["owner"] == "gateway"
+        assert critical.details["reason"] == "static_ip"
 
         # Telegram se envía en segundo plano; `flush` vacía la cola de forma determinista.
         await notifier.flush()
@@ -246,7 +248,7 @@ async def test_gateway_arp_spoofing_emits_critical_alert_mqtt_and_telegram(
         assert url == "https://api.telegram.org/bot123:TESTTOKEN/sendMessage"
         assert body["chat_id"] == "-100999"
         assert body["parse_mode"] == "HTML"
-        assert "GATEWAY_SPOOF" in str(body["text"])
+        assert "IP_SPOOF" in str(body["text"])
 
         # Ráfaga dentro del cooldown (10s < 60s) no inunda Telegram.
         flood = await monitor.inspect_event(
@@ -261,9 +263,168 @@ async def test_gateway_arp_spoofing_emits_critical_alert_mqtt_and_telegram(
             NetworkEvent(timestamp=1070.0, mac=attacker_mac, ip="192.168.1.1", source="arp")
         )
         assert len(after_cooldown) == 1
-        assert after_cooldown[0].event_type == "GATEWAY_SPOOF"
+        assert after_cooldown[0].event_type == "IP_SPOOF"
         await notifier.flush()
         assert len(sent_requests) == 2
+
+
+_BROKER_MAC = "aa:bb:cc:dd:ee:30"
+_BROKER_IP = "192.168.1.10"
+_ATTACKER_MAC = "de:ad:be:ef:00:01"
+
+
+def _arp(ts: float, mac: str, ip: str, *, frame_mac: str | None = None) -> NetworkEvent:
+    return NetworkEvent(timestamp=ts, mac=mac, ip=ip, source="arp", frame_mac=frame_mac or mac)
+
+
+def _spoof_monitor(*, arp_proxy_macs: tuple[str, ...] = ()) -> SecurityMonitor:
+    """Monitor con gateway y broker de IP fija; sin NEW_DEVICE para aislar las reglas ARP."""
+    return SecurityMonitor(
+        AppConfig(
+            network=NetworkConfig(gateway_ip="192.168.1.1", gateway_mac="aa:bb:cc:dd:ee:01"),
+            security=SecurityConfig(detect_unknown_macs=False, arp_proxy_macs=arp_proxy_macs),
+            devices=[
+                DeviceConfig(
+                    mac=_BROKER_MAC,
+                    slug="mqtt_broker",
+                    name="Broker",
+                    role="infra",
+                    static_ip=_BROKER_IP,
+                ),
+                DeviceConfig(mac="aa:bb:cc:dd:ee:10", slug="phone", name="Teléfono"),
+            ],
+        )
+    )
+
+
+async def test_static_ip_claims_are_critical_for_every_protected_device() -> None:
+    """Una IP fija reclamada por otra MAC alerta siempre, aunque su dueño lleve días callado."""
+    monitor = _spoof_monitor()
+    assert await monitor.inspect_event(_arp(1000.0, _BROKER_MAC, _BROKER_IP)) == []
+
+    # Un intermediario reclama con la misma MAC la IP de sus dos víctimas, casi a la vez: el
+    # cooldown de la primera alerta no debe ocultar la segunda.
+    late = 1000.0 + 5 * 86_400.0
+    emitted = [
+        *await monitor.inspect_event(_arp(late, _ATTACKER_MAC, _BROKER_IP)),
+        *await monitor.inspect_event(_arp(late + 1.0, _ATTACKER_MAC, "192.168.1.1")),
+        *await monitor.inspect_event(_arp(late + 2.0, _ATTACKER_MAC, _BROKER_IP)),
+    ]
+    assert [(a.event_type, a.severity, a.ip, a.details["owner"]) for a in emitted] == [
+        ("IP_SPOOF", "CRITICAL", _BROKER_IP, "mqtt_broker"),
+        ("IP_SPOOF", "CRITICAL", "192.168.1.1", "gateway"),
+    ]
+    assert emitted[0].details["expected_mac"] == _BROKER_MAC
+    assert emitted[0].details["spoofed_mac"] == _ATTACKER_MAC
+
+    # La insistencia del atacante nunca lo convierte en dueño.
+    again = await monitor.inspect_event(_arp(late + 600.0, _ATTACKER_MAC, _BROKER_IP))
+    assert [a.details["expected_mac"] for a in again] == [_BROKER_MAC]
+    assert await monitor.inspect_event(_arp(late + 601.0, _BROKER_MAC, _BROKER_IP)) == []
+
+
+async def test_live_ip_conflict_alerts_but_dhcp_reassignment_does_not() -> None:
+    """Una IP aprendida alerta solo si su dueño estaba activo hace menos de un minuto."""
+    monitor = _spoof_monitor()
+    phone, other, ip = "aa:bb:cc:dd:ee:10", "02:aa:bb:cc:dd:02", "192.168.1.50"
+    assert await monitor.inspect_event(_arp(1000.0, phone, ip)) == []
+
+    # Un DHCP REQUEST con la IP de otro equipo es una petición que el servidor puede negar, y mDNS
+    # no modifica la caché ARP de nadie: ninguno de los dos reclama la dirección.
+    for source in ("dhcp", "mdns"):
+        event = NetworkEvent(timestamp=1001.0, mac=other, ip=ip, source=source)
+        assert await monitor.inspect_event(event) == []
+
+    # El tráfico mDNS del dueño renueva su actividad: a los 59 s de él sigue siendo un choque.
+    await monitor.inspect_event(NetworkEvent(timestamp=1030.0, mac=phone, ip=ip, source="mdns"))
+    conflict = await monitor.inspect_event(_arp(1089.0, other, ip))
+    assert [(a.event_type, a.severity) for a in conflict] == [("IP_SPOOF", "WARNING")]
+    assert conflict[0].details["reason"] == "live_conflict"
+    assert conflict[0].details["owner"] == "phone"
+    assert conflict[0].details["expected_mac"] == phone
+
+    # Cumplidos los 60 s sin rastro del dueño, la IP cambia de manos en silencio.
+    assert await monitor.inspect_event(_arp(1090.0, other, ip)) == []
+    assert monitor._ip_owners[ip].mac == other
+
+
+async def test_arp_mac_mismatch_alerts_once_per_sender_and_teaches_nothing() -> None:
+    """Un ARP cuya MAC no coincide con la de la trama alerta y no altera la tabla de dueños."""
+    monitor = _spoof_monitor()
+    phone, ip = "aa:bb:cc:dd:ee:10", "192.168.1.50"
+
+    alerts = await monitor.inspect_event(_arp(1000.0, phone, ip, frame_mac=_ATTACKER_MAC))
+    assert [(a.event_type, a.severity) for a in alerts] == [("ARP_MAC_MISMATCH", "WARNING")]
+    assert alerts[0].details["arp_mac"] == phone
+    assert alerts[0].details["frame_mac"] == _ATTACKER_MAC
+    assert ip not in monitor._ip_owners
+
+    # El cooldown sigue al emisor de la trama aunque cambie la MAC declarada.
+    other = _arp(1001.0, "02:aa:bb:cc:dd:02", "192.168.1.51", frame_mac=_ATTACKER_MAC)
+    assert await monitor.inspect_event(other) == []
+
+    # Una trama falsificada no mantiene vivo al dueño real: pasado su minuto, la IP queda libre.
+    await monitor.inspect_event(_arp(1010.0, phone, ip))
+    await monitor.inspect_event(_arp(1060.0, phone, ip, frame_mac=_ATTACKER_MAC))
+    assert monitor._ip_owners[ip].last_seen == 1010.0
+
+    # Una IP fija reclamada con una trama incoherente dispara las dos reglas.
+    both = await monitor.inspect_event(
+        _arp(1200.0, "02:aa:bb:cc:dd:03", _BROKER_IP, frame_mac=_ATTACKER_MAC)
+    )
+    assert [a.event_type for a in both] == ["ARP_MAC_MISMATCH", "IP_SPOOF"]
+
+
+async def test_arp_proxy_macs_silence_repeaters_without_hiding_their_clients() -> None:
+    """Un repetidor autorizado puede reescribir tramas y responder por IPs ajenas."""
+    repeater = "9c:53:22:00:00:30"
+    monitor = _spoof_monitor(arp_proxy_macs=(repeater.upper(),))
+    phone, ip = "aa:bb:cc:dd:ee:10", "192.168.1.50"
+
+    # Trama reescrita por el repetidor: sin alerta, y el cliente se aprende con su propia MAC.
+    assert await monitor.inspect_event(_arp(1000.0, phone, ip, frame_mac=repeater)) == []
+    assert monitor._ip_owners[ip].mac == phone
+
+    # El repetidor responde por el cliente y por el broker: ni alerta ni se queda con la IP.
+    assert await monitor.inspect_event(_arp(1005.0, repeater, ip)) == []
+    assert await monitor.inspect_event(_arp(1006.0, repeater, _BROKER_IP)) == []
+    assert monitor._ip_owners[ip].mac == phone
+
+    # Un atacante que llega a través del repetidor sigue detectándose.
+    spoof = await monitor.inspect_event(_arp(1010.0, _ATTACKER_MAC, _BROKER_IP, frame_mac=repeater))
+    assert [a.event_type for a in spoof] == ["IP_SPOOF"]
+
+
+async def test_host_address_is_protected_and_owner_table_stays_bounded() -> None:
+    """El propio host se defiende sin declararlo, y las IP aprendidas no se acumulan."""
+    monitor = _spoof_monitor()
+    host_mac = "aa:bb:cc:00:00:05"
+    binding: list[tuple[str, str] | None] = [("192.168.1.5", host_mac)]
+    monitor.refresh_host_binding(1000.0)
+    monitor.set_host_binding_provider(lambda: binding[0])
+
+    # Aunque otro equipo ocupara antes esa IP en la tabla, el host recupera su dirección.
+    await monitor.inspect_event(_arp(999.0, _ATTACKER_MAC, "192.168.1.5"))
+    monitor.refresh_host_binding(1000.0)
+    alerts = await monitor.inspect_event(_arp(1001.0, _ATTACKER_MAC, "192.168.1.5"))
+    assert [(a.severity, a.details["owner"]) for a in alerts] == [("WARNING", "sentinel")]
+
+    # Una IP fija declarada en config.yaml prevalece sobre la dirección detectada.
+    binding[0] = (_BROKER_IP, host_mac)
+    monitor.refresh_host_binding(1002.0)
+    assert monitor._ip_owners[_BROKER_IP].mac == _BROKER_MAC
+
+    # Interfaz caída o sin dirección: no hay nada que registrar.
+    binding[0] = None
+    monitor.refresh_host_binding(1003.0)
+
+    # Las direcciones ajenas a la subred no se aprenden y las aprendidas caducan.
+    for index in range(2, 200):
+        await monitor.inspect_event(_arp(1004.0, _ATTACKER_MAC, f"10.0.0.{index}"))
+        await monitor.inspect_event(_arp(1004.0, _ATTACKER_MAC, f"192.168.1.{index}"))
+    assert all(ip.startswith("192.168.1.") for ip in monitor._ip_owners)
+    monitor.prune_stale_state(1065.0)
+    assert set(monitor._ip_owners) == {"192.168.1.1", _BROKER_IP}
 
 
 async def test_telegram_notifier_disabled_non_critical_and_retry_resilience() -> None:
@@ -287,7 +448,7 @@ async def test_telegram_notifier_disabled_non_critical_and_retry_resilience() ->
     )
     critical_alert = SecurityAlert(
         severity="CRITICAL",
-        event_type="GATEWAY_SPOOF",
+        event_type="IP_SPOOF",
         mac="de:ad:be:ef:00:01",
         ip="192.168.1.1",
         details={"expected_mac": "aa:bb:cc:dd:ee:01"},
@@ -502,7 +663,7 @@ async def test_arp_storm_detection() -> None:
 def _critical_alert(timestamp: float = 1_700_000_000.0) -> SecurityAlert:
     return SecurityAlert(
         severity="CRITICAL",
-        event_type="GATEWAY_SPOOF",
+        event_type="IP_SPOOF",
         mac="de:ad:be:ef:00:01",
         ip="192.168.1.1",
         details={"expected_mac": "aa:bb:cc:dd:ee:01"},
@@ -634,7 +795,7 @@ async def test_slow_telegram_does_not_block_event_processing() -> None:
         worker = asyncio.create_task(notifier.run(stop_event))
         release.set()
         first = await asyncio.wait_for(sent.get(), timeout=1.0)
-        assert "GATEWAY_SPOOF" in str(first["text"])
+        assert "IP_SPOOF" in str(first["text"])
 
         # Una alerta encolada justo antes del apagado se envía en el vaciado final.
         assert notifier.enqueue_alert(_critical_alert(1_700_000_100.0)) is True

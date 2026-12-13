@@ -17,8 +17,9 @@ from netpresence.models import (
 )
 
 SLUG_REGEX = re.compile(r"^[a-z0-9_]+$")
-# Límite superior del barrido ARP (equivalente a una subred /22): por encima de este tamaño un
-# barrido a baja tasa tarda varios minutos y puede saturar la tabla ARP del kernel en equipos LAN.
+# Límite superior del barrido ARP, equivalente a una subred /22. A la tasa por defecto (10
+# solicitudes/s) recorrerla lleva casi dos minutos; con subredes mayores el barrido ocuparía buena
+# parte de `sweep_interval_sec` y mantendría un goteo casi continuo de broadcast en la LAN.
 MAX_SWEEP_HOSTS = 1024
 
 # Configuración común de los esquemas Pydantic. `hide_input_in_errors` impide que `ValidationError`
@@ -55,11 +56,19 @@ class DeviceConfig(BaseModel):
     name: str = Field(min_length=1)
     role: ConfiguredDeviceRole = "person"
     grace_period_sec: int | None = Field(default=None, gt=0)
+    static_ip: str | None = None
 
     @field_validator("mac")
     @classmethod
     def _validate_mac(cls, value: str) -> str:
         return normalize_mac(value)
+
+    @field_validator("static_ip")
+    @classmethod
+    def _validate_static_ip(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return str(ipaddress.IPv4Address(value.strip()))
 
     @field_validator("slug")
     @classmethod
@@ -152,6 +161,7 @@ class StorageConfig(BaseModel):
 
     db_path: Path = Path("data/netpresence.db")
     retention_days: int = Field(default=30, gt=0)
+    untrusted_retention_days: int = Field(default=7, gt=0)
 
 
 class MqttConfig(BaseModel):
@@ -284,6 +294,12 @@ class SecurityConfig(BaseModel):
     iot_offline_alerts: bool = True
     alert_hold_sec: int = Field(default=300, ge=5, le=86_400)
     monitored_iot_ports: tuple[int, ...] = (22, 23, 80, 443, 554, 6668, 8080)
+    arp_proxy_macs: tuple[str, ...] = ()
+
+    @field_validator("arp_proxy_macs")
+    @classmethod
+    def _normalize_arp_proxy_macs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(normalize_mac(mac) for mac in value))
 
     @field_validator("monitored_iot_ports")
     @classmethod
@@ -373,6 +389,38 @@ class AppConfig(BaseModel):
             if device.slug in seen_slugs:
                 raise ValueError(f"Slug duplicado en devices: {device.slug}")
             seen_slugs.add(device.slug)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_static_ips(self) -> Self:
+        # Una IP fija mal escrita no produciría ningún síntoma: el dispositivo quedaría sin
+        # protección en silencio. Por eso se exige que pertenezca a la subred y que cada IP tenga
+        # un único dueño, incluido el gateway.
+        subnet = ipaddress.IPv4Network(self.network.subnet)
+        owners: dict[str, str] = {}
+        for device in self.devices:
+            if device.static_ip is None:
+                continue
+            if ipaddress.IPv4Address(device.static_ip) not in subnet:
+                raise ValueError(
+                    f"static_ip {device.static_ip} de '{device.slug}' no pertenece a "
+                    f"network.subnet {self.network.subnet}"
+                )
+            if device.static_ip in owners:
+                raise ValueError(
+                    f"static_ip {device.static_ip} repetida en '{owners[device.static_ip]}' y "
+                    f"'{device.slug}'"
+                )
+            if (
+                device.static_ip == self.network.gateway_ip
+                and self.network.gateway_mac is not None
+                and device.mac != self.network.gateway_mac
+            ):
+                raise ValueError(
+                    f"static_ip {device.static_ip} de '{device.slug}' es network.gateway_ip, pero "
+                    "su MAC no coincide con network.gateway_mac"
+                )
+            owners[device.static_ip] = device.slug
         return self
 
     @model_validator(mode="after")

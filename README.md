@@ -12,8 +12,8 @@ English documentation: [docs/user-guide.md](docs/user-guide.md)
 - **Captura pasiva y descubrimiento.** Escucha ARP, DHCP y mDNS con un filtro BPF y realiza un
   barrido ARP suave y limitado de la subred para descubrir equipos silenciosos.
 - **Vigilancia de seguridad.** Dispositivos desconocidos (con fabricante y detección de MAC
-  aleatoria), suplantación ARP del gateway, ráfagas ARP, deriva de puertos e indisponibilidad de
-  dispositivos IoT.
+  aleatoria), suplantación ARP del gateway y de cualquier equipo con IP fija, choques de IP, ARP
+  con MAC incoherente, ráfagas ARP, deriva de puertos e indisponibilidad de dispositivos IoT.
 - **Correlación DNS opcional** con AdGuard Home o Pi-hole para detectar dominios anómalos.
 - **Home Assistant.** Entidades creadas automáticamente, disponibilidad mediante LWT y un sensor
   de problema de seguridad con los detalles de cada alerta.

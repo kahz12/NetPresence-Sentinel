@@ -347,7 +347,7 @@ async def test_exponential_reconnect_and_state_resync() -> None:
     await bridge.publish_alert(
         SecurityAlert(
             severity="CRITICAL",
-            event_type="GATEWAY_SPOOF",
+            event_type="IP_SPOOF",
             mac="11:22:33:44:55:66",
             ip="192.168.1.1",
             details={"expected_mac": "aa:bb:cc:dd:ee:01"},
@@ -667,12 +667,17 @@ def security_config_file(tmp_path: Path) -> Path:
 
 async def test_run_daemon_security_alerts_end_to_end(
     security_config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Comprueba que intrusos y spoofing en `run_daemon` publiquen en MQTT y notifiquen Telegram.
 
     `NEW_DEVICE` (WARNING) enciende el sensor en Home Assistant sin enviar a Telegram; un
-    `GATEWAY_SPOOF` posterior (CRITICAL) rearma el sensor y despacha la alerta por Telegram.
+    `IP_SPOOF` contra el gateway (CRITICAL) rearma el sensor y despacha la alerta por Telegram. La
+    IP del propio host queda protegida sin declararla en config.yaml.
     """
+    sniffer_module = "netpresence.ingestor.sniffer"
+    monkeypatch.setattr(f"{sniffer_module}._resolve_interface_mac", lambda _: "aa:bb:cc:00:00:05")
+    monkeypatch.setattr(f"{sniffer_module}._resolve_interface_ip", lambda _: "192.168.1.5")
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
     sniffer_callbacks: list[Callable[[Any], None]] = []
     telegram_sent: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -773,7 +778,20 @@ async def test_run_daemon_security_alerts_end_to_end(
 
     tg_body = await asyncio.wait_for(telegram_sent.get(), timeout=1.0)
     assert tg_body["chat_id"] == "-100777"
-    assert "GATEWAY_SPOOF" in str(tg_body["text"])
+    assert "IP_SPOOF" in str(tg_body["text"])
+
+    # El mismo atacante reclama la IP del host de Sentinel, la otra mitad del intermediario.
+    sniffer_callbacks[0](
+        Ether(src="de:ad:be:ef:00:99", dst="aa:bb:cc:00:00:05")
+        / ARP(op=2, hwsrc="de:ad:be:ef:00:99", psrc="192.168.1.5", pdst="192.168.1.5")
+    )
+    host_attrs: dict[str, Any] = {}
+    while host_attrs.get("ip") != "192.168.1.5":
+        topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
+        if topic == "netpresence/security/alert/attrs":
+            host_attrs = json.loads(str(payload))
+    assert host_attrs["event_type"] == "IP_SPOOF"
+    assert host_attrs["details"]["owner"] == "sentinel"
 
     stop_event.set()
     await asyncio.wait_for(daemon_task, timeout=1.0)

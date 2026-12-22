@@ -240,9 +240,10 @@ journalctl -u netpresence -f
 ```
 
 La unidad concede `CAP_NET_RAW` y `CAP_NET_ADMIN` mediante `AmbientCapabilities`, limita el resto
-con `CapabilityBoundingSet` y aplica un endurecimiento amplio: sistema de archivos de solo
-lectura salvo `data/`, filtro de llamadas al sistema, `NoNewPrivileges`, `PrivateTmp` y
-`MemoryDenyWriteExecute`, entre otras. Se reinicia siempre a los 5 segundos si se detiene.
+con `CapabilityBoundingSet`, supervisa el proceso mediante `Type=notify` y `WatchdogSec=60` y
+aplica un endurecimiento amplio: sistema de archivos de solo lectura salvo `data/`, filtro de
+llamadas al sistema, `NoNewPrivileges`, `PrivateTmp` y `MemoryDenyWriteExecute`, entre otras. Se
+reinicia siempre a los 5 segundos si se detiene.
 
 Para actualizar:
 
@@ -1339,9 +1340,10 @@ funciona siempre que el punto de acceso no aísle a los clientes.
 **¿Afecta a los teléfonos que usan una VPN como Tailscale?** No. La VPN cifra el tráfico de las
 aplicaciones, pero el teléfono sigue conectado al Wi-Fi con su MAC y sigue respondiendo a ARP.
 
-**¿Puedo ejecutar dos instancias?** No contra el mismo Home Assistant: los identificadores únicos
-y los tópicos de descubrimiento de las entidades son fijos (`netpresence_...`), así que la segunda
-instancia sobrescribiría las entidades de la primera.
+**¿Puedo ejecutar dos instancias?** Sí, incluso contra el mismo broker y el mismo Home Assistant
+(por ejemplo, una por cada VLAN). Asigna a cada instancia un `mqtt.base_topic`, un `mqtt.client_id`
+y un `storage.db_path` distintos: los tópicos de descubrimiento, los `unique_id` y el dispositivo
+virtual de Home Assistant se derivan automáticamente de `mqtt.base_topic` para que no colisionen.
 
 **¿Se puede ejecutar en una Raspberry Pi?** Sí, en cualquier Linux con Python 3.12 o Docker.
 
@@ -1359,7 +1361,8 @@ teléfono se conecta al Wi-Fi.
 ## 15. Referencia de la línea de comandos
 
 ```text
-netpresence [--config RUTA] [--log-level NIVEL] [--heartbeat-file RUTA] [--check-config]
+netpresence [--config RUTA] [--log-level NIVEL] [--heartbeat-file RUTA]
+            [--check-config | --status | --events [--limit N] | --reset-baseline SLUG_O_MAC]
 ```
 
 | Opción | Por defecto | Descripción |
@@ -1368,6 +1371,10 @@ netpresence [--config RUTA] [--log-level NIVEL] [--heartbeat-file RUTA] [--check
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` o `ERROR`. |
 | `--heartbeat-file` | desactivado | Archivo que el demonio actualiza cada 15 segundos mientras la captura funciona; lo usa el `HEALTHCHECK` de Docker. Se borra al detenerse. |
 | `--check-config` | | Valida la configuración, muestra un resumen sin secretos y termina. No captura tráfico. |
+| `--status` | | Consulta la base SQLite en solo lectura y muestra el estado de los dispositivos registrados. |
+| `--events` | | Muestra los últimos eventos de `events_log` (cambios de estado y alertas) en solo lectura. |
+| `--limit` | `20` | Número máximo de registros a mostrar con `--events`. |
+| `--reset-baseline` | | Reinicia las líneas base de puertos y DNS de un dispositivo IoT (por slug o MAC). |
 
 Códigos de salida: `0` en una parada normal o con una configuración válida; `1` ante un error de
 configuración o de arranque.

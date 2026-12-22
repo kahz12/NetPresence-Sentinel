@@ -4,7 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# El demonio notifica READY=1 al abrir el socket BPF, envía WATCHDOG=1 cada 15 s mientras la
+# captura sigue activa y emite STOPPING=1 al detenerse, replicando el HEALTHCHECK de Docker.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
 User=netpresence
 Group=netpresence
 WorkingDirectory=/opt/netpresence-sentinel

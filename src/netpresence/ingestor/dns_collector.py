@@ -3,7 +3,8 @@
 import asyncio
 import ipaddress
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
@@ -17,6 +18,7 @@ from netpresence.redaction import describe_http_error
 logger = logging.getLogger(__name__)
 
 QueryConsumer = Callable[[Sequence[DnsQueryEntry]], Awaitable[Any]]
+CursorPersister = Callable[[float], Awaitable[None]]
 
 # Códigos de estado de FTLDNS en Pi-hole v5 que corresponden a consultas permitidas: 2 (reenviada a
 # upstream), 3 (respondida desde caché), 12 (reintentada), 13 (reintento ignorado, habitual durante
@@ -186,9 +188,15 @@ class DnsLogCollector:
         on_queries: QueryConsumer | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         request_timeout_sec: float = 10.0,
+        initial_cursor_ts: float | None = None,
+        initial_seen_at_cursor: Iterable[tuple[str, str, str]] = (),
+        on_cursor_advanced: CursorPersister | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._config = config
         self._on_queries = on_queries
+        self._on_cursor_advanced = on_cursor_advanced
+        self._clock = clock
         auth = (
             httpx.BasicAuth(config.username, config.password or "")
             if config.provider == "adguard" and config.username
@@ -201,8 +209,24 @@ class DnsLogCollector:
         )
         self._closed = False
         self._pihole_sid: str | None = None
-        self._last_cursor_ts: float = 0.0
-        self._seen_at_cursor: set[tuple[str, str, str]] = set()
+        # Por defecto arranca mirando solo la última ventana `poll_interval_sec` para evitar
+        # reproducir consultas históricas antiguas (con asignaciones DHCP ya obsoletas) en cada
+        # arranque en frío.
+        default_cursor = max(0.0, clock() - config.poll_interval_sec)
+        self._last_cursor_ts: float = (
+            default_cursor if initial_cursor_ts is None else max(0.0, initial_cursor_ts)
+        )
+        self._seen_at_cursor: set[tuple[str, str, str]] = set(initial_seen_at_cursor)
+
+    @property
+    def last_cursor_ts(self) -> float:
+        """Marca temporal más reciente procesada por el colector DNS."""
+        return self._last_cursor_ts
+
+    @property
+    def seen_at_cursor(self) -> frozenset[tuple[str, str, str]]:
+        """Firmas `(client_ip, domain, query_type)` ya procesadas en `last_cursor_ts`."""
+        return frozenset(self._seen_at_cursor)
 
     async def __aenter__(self) -> Self:
         return self
@@ -329,6 +353,8 @@ class DnsLogCollector:
         new_entries = self._filter_new_entries(fetched)
         if new_entries and self._on_queries is not None:
             await self._on_queries(new_entries)
+        if new_entries and self._on_cursor_advanced is not None:
+            await self._on_cursor_advanced(self._last_cursor_ts)
         return new_entries
 
     async def run(self, stop_event: asyncio.Event) -> None:

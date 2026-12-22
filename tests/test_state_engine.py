@@ -431,3 +431,67 @@ async def test_metrics_count_gateway_as_infra_and_vendor_is_persisted(tmp_path: 
         record = await repo.get_device(stranger)
         assert record is not None
         assert record.vendor == "Raspberry Pi Foundation"
+
+
+async def test_new_device_upserts_once_and_run_throttles_timeout_evaluations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NEW_DEVICE hace un único upsert en SQLite y `run()` no evalúa timeouts por cada paquete."""
+    config = _build_test_config()
+    queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
+
+    async with DeviceRepository(tmp_path / "single_upsert.db") as repo:
+        monitor = SecurityMonitor(config, repository=repo)
+        await monitor.initialize()
+        engine = StateEngine(
+            config,
+            queue,
+            repository=repo,
+            security_monitor=monitor,
+            eval_interval_sec=10.0,
+        )
+        await engine.initialize(now=1000.0)
+
+        upsert_calls = 0
+        original_upsert = repo.upsert_device
+
+        async def counting_upsert(*args: object, **kwargs: object) -> None:
+            nonlocal upsert_calls
+            upsert_calls += 1
+            await original_upsert(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(repo, "upsert_device", counting_upsert)
+
+        await engine.process_event(
+            NetworkEvent(timestamp=1005.0, mac="02:aa:bb:cc:dd:77", ip="192.168.1.77", source="arp")
+        )
+        assert upsert_calls == 1
+
+        eval_calls = 0
+        original_eval = engine.evaluate_timeouts
+
+        async def counting_eval(
+            now: float, *, mono_now: float | None = None
+        ) -> list[StateTransition]:
+            nonlocal eval_calls
+            eval_calls += 1
+            return await original_eval(now, mono_now=mono_now)
+
+        monkeypatch.setattr(engine, "evaluate_timeouts", counting_eval)
+
+        stop_event = asyncio.Event()
+        runner = asyncio.create_task(engine.run(stop_event))
+        for idx in range(5):
+            queue.put_nowait(
+                NetworkEvent(
+                    timestamp=1010.0 + idx,
+                    mac="aa:bb:cc:dd:ee:10",
+                    ip="192.168.1.50",
+                    source="arp",
+                )
+            )
+        await asyncio.sleep(0.05)
+        stop_event.set()
+        await asyncio.wait_for(runner, timeout=1.0)
+        assert eval_calls == 0

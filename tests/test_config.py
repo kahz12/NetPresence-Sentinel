@@ -160,13 +160,18 @@ def test_static_ip_and_arp_proxy_macs_validation() -> None:
 
 def test_soft_sweep_subnet_size_limit() -> None:
     """El barrido suave rechaza subredes de más de 1024 hosts salvo que se desactive."""
-    assert AppConfig(network=NetworkConfig(subnet="10.0.0.0/22")).presence.sweep_enabled is True
+    assert (
+        AppConfig(
+            network=NetworkConfig(subnet="10.0.0.0/22", gateway_ip="10.0.0.1")
+        ).presence.sweep_enabled
+        is True
+    )
 
     with pytest.raises(ValidationError, match="barrido suave"):
-        AppConfig(network=NetworkConfig(subnet="10.0.0.0/16"))
+        AppConfig(network=NetworkConfig(subnet="10.0.0.0/16", gateway_ip="10.0.0.1"))
 
     relaxed = AppConfig(
-        network=NetworkConfig(subnet="10.0.0.0/16"),
+        network=NetworkConfig(subnet="10.0.0.0/16", gateway_ip="10.0.0.1"),
         presence=PresenceConfig(sweep_enabled=False),
     )
     assert relaxed.presence.sweep_enabled is False
@@ -175,6 +180,39 @@ def test_soft_sweep_subnet_size_limit() -> None:
         PresenceConfig(sweep_rate_pps=0)
     with pytest.raises(ValidationError):
         PresenceConfig(sweep_interval_sec=10)
+
+
+def test_gateway_in_subnet_and_device_grace_period_validation() -> None:
+    """`gateway_ip` debe pertenecer a `subnet` y cada `grace_period_sec` superar el sondeo."""
+    with pytest.raises(ValidationError, match=r"network\.gateway_ip.*no pertenece"):
+        NetworkConfig(subnet="10.0.0.0/24", gateway_ip="192.168.1.1")
+
+    with pytest.raises(ValidationError, match="grace_period_sec de 'phone'"):
+        AppConfig(
+            presence=PresenceConfig(probe_interval_sec=20),
+            devices=[
+                DeviceConfig(
+                    mac="aa:bb:cc:dd:ee:10",
+                    slug="phone",
+                    name="Teléfono",
+                    grace_period_sec=20,
+                )
+            ],
+        )
+
+    valid = AppConfig(
+        network=NetworkConfig(subnet="10.0.0.0/24", gateway_ip="10.0.0.1"),
+        presence=PresenceConfig(probe_interval_sec=20),
+        devices=[
+            DeviceConfig(
+                mac="aa:bb:cc:dd:ee:10",
+                slug="phone",
+                name="Teléfono",
+                grace_period_sec=21,
+            )
+        ],
+    )
+    assert valid.devices[0].grace_period_sec == 21
 
 
 def test_telegram_notify_event_types_validation() -> None:
@@ -381,3 +419,95 @@ def test_check_config_reports_mqtt_tls_modes(
     assert (
         f"MQTT: 192.168.1.10:8883 (TLS sin verificar hostname, ca_cert={ca_file}," in out_insecure
     )
+
+
+@pytest.mark.usefixtures("restore_http_loggers")
+def test_cli_status_events_and_reset_baseline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--status`, `--events` y `--reset-baseline` operan sobre SQLite sin capturar tráfico."""
+    import asyncio
+
+    from netpresence.main import cli
+    from netpresence.models import PresenceState
+    from netpresence.storage.repository import DeviceRepository
+
+    db_path = tmp_path / "sentinel.db"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "storage:",
+                f"  db_path: '{db_path.as_posix()}'",
+                "devices:",
+                "  - mac: 'aa:bb:cc:dd:ee:20'",
+                "    slug: 'cam_living'",
+                "    name: 'Cámara Sala'",
+                "    role: 'iot'",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Sin base de datos creada todavía, `--status` falla limpiamente y no crea archivo vacío.
+    with pytest.raises(SystemExit) as exc_info:
+        cli(["--config", str(cfg_path), "--status"])
+    assert exc_info.value.code == 1
+    assert not db_path.exists()
+
+    async def seed() -> None:
+        async with DeviceRepository(db_path) as repo:
+            await repo.upsert_device(
+                mac="aa:bb:cc:dd:ee:20",
+                timestamp=1_700_000_000.0,
+                slug="cam_living",
+                name="Cámara Sala",
+                role="iot",
+                vendor="Espressif",
+                last_ip="192.168.1.60",
+                state=PresenceState.HOME,
+            )
+            await repo.log_event(
+                timestamp=1_700_000_001.0,
+                mac="aa:bb:cc:dd:ee:20",
+                event_type="STATE_CHANGE",
+                payload={"new_state": "HOME"},
+            )
+            await repo.log_event(
+                timestamp=1_700_000_002.0,
+                mac="aa:bb:cc:dd:ee:20",
+                event_type="SECURITY_ALERT",
+                payload={"alert_type": "PORT_DRIFT", "new_ports": [23]},
+            )
+            await repo.save_iot_port_baseline("aa:bb:cc:dd:ee:20", {80, 554}, 1_700_000_000.0)
+            await repo.record_iot_dns_domains("aa:bb:cc:dd:ee:20", {"ntp.org"}, 1_700_000_000.0)
+
+    asyncio.run(seed())
+
+    cli(["--config", str(cfg_path), "--status"])
+    status_out = capsys.readouterr().out
+    assert "total=1, HOME=1, GRACE=0, AWAY=0" in status_out
+    assert "cam_living" in status_out
+    assert "192.168.1.60" in status_out
+
+    cli(["--config", str(cfg_path), "--events", "--limit", "1"])
+    events_out = capsys.readouterr().out
+    assert "Últimos 1 eventos" in events_out
+    assert "PORT_DRIFT" in events_out
+    assert "STATE_CHANGE" not in events_out
+
+    cli(["--config", str(cfg_path), "--reset-baseline", "cam_living"])
+    reset_out = capsys.readouterr().out
+    assert "cam_living (aa:bb:cc:dd:ee:20)" in reset_out
+    assert "3 filas de puertos y 2 filas DNS eliminadas" in reset_out
+
+    async def verify_empty() -> tuple[bool, tuple[float | None, set[str]]]:
+        async with DeviceRepository(db_path, read_only=True) as repo:
+            has_ports, _ports, _ts = await repo.get_iot_port_baseline("aa:bb:cc:dd:ee:20")
+            dns = await repo.get_iot_dns_baseline("aa:bb:cc:dd:ee:20")
+            return has_ports, dns
+
+    has_ports, dns_baseline = asyncio.run(verify_empty())
+    assert has_ports is False
+    assert dns_baseline == (None, set())

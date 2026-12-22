@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -108,7 +109,11 @@ async def test_adguard_collector_parsing_auth_and_cursor_deduplication() -> None
         password="secret",
         query_limit=100,
     )
-    async with DnsLogCollector(cfg, transport=httpx.MockTransport(handler)) as collector:
+    async with DnsLogCollector(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        initial_cursor_ts=0.0,
+    ) as collector:
         first_batch = await collector.poll_once()
         assert [e.domain for e in first_batch] == ["ads.tracker.net", "api.tuyaus.com"]
         assert first_batch[0].blocked is True
@@ -160,7 +165,11 @@ async def test_pihole_v6_session_auth_reauth_on_401_and_query_parsing() -> None:
         password="app-password",
         query_limit=50,
     )
-    async with DnsLogCollector(cfg, transport=httpx.MockTransport(handler)) as collector:
+    async with DnsLogCollector(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        initial_cursor_ts=0.0,
+    ) as collector:
         first = await collector.poll_once()
         assert len(first) == 1
         assert first[0].domain == "host1.iot.example.com"
@@ -200,7 +209,11 @@ async def test_pihole_v5_legacy_api_parsing() -> None:
         password="legacy-token",
         query_limit=50,
     )
-    async with DnsLogCollector(cfg, transport=httpx.MockTransport(handler)) as collector:
+    async with DnsLogCollector(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        initial_cursor_ts=0.0,
+    ) as collector:
         entries = await collector.poll_once()
         assert len(entries) == 2
         assert entries[0].domain == "mqtt.tuyaus.com"
@@ -467,15 +480,20 @@ async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Pat
     ) -> SnifferBackendProtocol:
         return _FakeSniffer(on_packet, on_started)
 
+    # En el primer arranque con la base vacía se registra la cámara vía ARP. Durante el segundo
+    # arranque se restaura su IP desde SQLite y llega una consulta DNS nueva (posterior al cursor
+    # persistido del primer arranque), que se correlaciona con ella y dispara MQTT + Telegram.
+    base_time = datetime.now(UTC).timestamp()
+    query_ts = [base_time]
+
     def dns_handler(_request: httpx.Request) -> httpx.Response:
-        # AdGuard Home siempre devuelve la misma consulta a un dominio `.onion` hecha desde la IP
-        # de la cámara. Que haya alerta depende de si el demonio ya conoce esa IP.
+        iso_ts = datetime.fromtimestamp(query_ts[0], tz=UTC).isoformat().replace("+00:00", "Z")
         return httpx.Response(
             200,
             json={
                 "data": [
                     {
-                        "time": "2026-12-06T18:00:00Z",
+                        "time": iso_ts,
                         "question": {"name": "exfil.evil.onion", "type": "A"},
                         "client": "192.168.1.60",
                         "reason": "NotFilteredNotFound",
@@ -527,6 +545,8 @@ async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Pat
     stop_event.set()
     await asyncio.wait_for(daemon_task, timeout=1.0)
 
+    # Nueva consulta 1 s después: supera el cursor persistido en el primer arranque.
+    query_ts[0] = base_time + 1.0
     stop_event2 = asyncio.Event()
     daemon_task2 = asyncio.create_task(
         run_daemon(
@@ -598,3 +618,138 @@ async def test_pihole_v5_password_never_reaches_logs(
         assert variant not in caplog.text
     assert "HTTP 500 Internal Server Error" in caplog.text
     assert "auth=***" in caplog.text
+
+
+async def test_dns_collector_cold_start_ignores_stale_history_and_persists_cursor() -> None:
+    """En arranque en frío ignora consultas previas a `poll_interval_sec` y persiste el cursor."""
+    now = 1_700_000_500.0
+    saved_cursors: list[float] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "queries": [
+                    {
+                        "time": now - 3600.0,
+                        "type": "A",
+                        "domain": "old-dhcp-lease.evil.onion",
+                        "client": "192.168.1.60",
+                        "status": "FORWARDED",
+                    },
+                    {
+                        "time": now - 10.0,
+                        "type": "A",
+                        "domain": "recent.vendor.com",
+                        "client": "192.168.1.60",
+                        "status": "FORWARDED",
+                    },
+                ]
+            },
+        )
+
+    async def persist_cursor(ts: float) -> None:
+        saved_cursors.append(ts)
+
+    cfg = DnsConfig(enabled=True, provider="pihole", poll_interval_sec=60)
+    async with DnsLogCollector(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        on_cursor_advanced=persist_cursor,
+        clock=lambda: now,
+    ) as collector:
+        fresh = await collector.poll_once()
+        assert [entry.domain for entry in fresh] == ["recent.vendor.com"]
+        assert saved_cursors == [now - 10.0]
+
+    # Al reiniciar inmediatamente con el cursor y las firmas guardadas, la consulta ya procesada
+    # en ese mismo instante no se reproduce.
+    async with DnsLogCollector(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        initial_cursor_ts=saved_cursors[-1],
+        initial_seen_at_cursor=collector.seen_at_cursor,
+        clock=lambda: now + 5.0,
+    ) as restarted:
+        assert await restarted.poll_once() == []
+
+
+async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: Path) -> None:
+    """Una ráfaga de dominios benignos inéditos genera una sola alerta agrupada con cooldown."""
+    config = AppConfig(
+        dns=DnsConfig(enabled=True, learning_period_hours=1.0),
+        devices=[
+            DeviceConfig(
+                mac="aa:bb:cc:dd:ee:20",
+                slug="smart_tv",
+                name="Smart TV",
+                role="iot",
+            )
+        ],
+    )
+    targets = [IotScanTarget(mac="aa:bb:cc:dd:ee:20", ip="192.168.1.60", slug="smart_tv")]
+    async with DeviceRepository(tmp_path / "dns_group.db") as repo:
+        monitor = SecurityMonitor(
+            config,
+            repository=repo,
+            iot_targets_provider=lambda: targets,
+            alert_cooldown_sec=60.0,
+        )
+        await monitor.initialize()
+
+        # Aprendizaje inicial.
+        assert (
+            await monitor.inspect_dns_queries(
+                [DnsQueryEntry(timestamp=1000.0, client_ip="192.168.1.60", domain="ntp.org")]
+            )
+            == []
+        )
+
+        # Tras vencer `learning_period_hours`, 3 dominios nuevos en un mismo lote se agrupan en 1.
+        after = 1000.0 + 3700.0
+        alerts = await monitor.inspect_dns_queries(
+            [
+                DnsQueryEntry(timestamp=after, client_ip="192.168.1.60", domain="cdn1.tv.example"),
+                DnsQueryEntry(
+                    timestamp=after + 1.0, client_ip="192.168.1.60", domain="cdn2.tv.example"
+                ),
+                DnsQueryEntry(
+                    timestamp=after + 2.0, client_ip="192.168.1.60", domain="cdn3.tv.example"
+                ),
+            ]
+        )
+        assert len(alerts) == 1
+        assert alerts[0].severity == "WARNING"
+        assert alerts[0].details["domain"] == "cdn1.tv.example"
+        assert alerts[0].details["domains"] == [
+            "cdn1.tv.example",
+            "cdn2.tv.example",
+            "cdn3.tv.example",
+        ]
+
+        # Dentro del cooldown otro dominio benigno se incorpora a la línea base sin generar ruido.
+        suppressed = await monitor.inspect_dns_queries(
+            [
+                DnsQueryEntry(
+                    timestamp=after + 10.0,
+                    client_ip="192.168.1.60",
+                    domain="cdn4.tv.example",
+                )
+            ]
+        )
+        assert suppressed == []
+        _started, known = await repo.get_iot_dns_baseline("aa:bb:cc:dd:ee:20")
+        assert {"cdn1.tv.example", "cdn2.tv.example", "cdn3.tv.example", "cdn4.tv.example"} <= known
+
+        # Pasado el cooldown vuelve a alertar ante otro dominio inédito.
+        resumed = await monitor.inspect_dns_queries(
+            [
+                DnsQueryEntry(
+                    timestamp=after + 70.0,
+                    client_ip="192.168.1.60",
+                    domain="cdn5.tv.example",
+                )
+            ]
+        )
+        assert len(resumed) == 1
+        assert resumed[0].details["domain"] == "cdn5.tv.example"

@@ -1008,3 +1008,145 @@ async def test_telegram_rate_limit_retry_after_and_fast_shutdown() -> None:
         stop_event.set()
         await asyncio.wait_for(worker, timeout=1.0)
         assert loop.time() - started < 0.5
+
+
+async def test_forged_arp_frame_cannot_spoof_presence_or_evade_security(tmp_path: Path) -> None:
+    """Un ARP falsificado no altera presencia ni IP, y NEW_DEVICE/ARP_STORM siguen a frame_mac."""
+    phone = "aa:bb:cc:dd:ee:10"
+    repeater = "9c:53:22:00:00:30"
+    attacker = "de:ad:be:ef:00:99"
+    config = AppConfig(
+        security=SecurityConfig(detect_unknown_macs=True, arp_proxy_macs=(repeater,)),
+        devices=[
+            DeviceConfig(mac=phone, slug="phone_primary", name="Teléfono", role="person"),
+        ],
+    )
+
+    async with DeviceRepository(tmp_path / "forged.db") as repo:
+        monitor = SecurityMonitor(
+            config,
+            repository=repo,
+            arp_storm_threshold=4,
+            arp_storm_window_sec=10.0,
+        )
+        await monitor.initialize()
+        engine = StateEngine(config, asyncio.Queue(), repository=repo, security_monitor=monitor)
+        await engine.initialize(now=1000.0)
+
+        # Atacante desconocido suplanta la MAC del teléfono ausente: el teléfono sigue AWAY, pero
+        # se emiten ARP_MAC_MISMATCH y NEW_DEVICE atribuyendo el intruso a `frame_mac` sin IP.
+        forged_away = NetworkEvent(
+            timestamp=1010.0,
+            mac=phone,
+            ip="192.168.1.250",
+            source="arp",
+            frame_mac=attacker,
+        )
+        assert await engine.process_event(forged_away) is None
+        assert engine.get_device_state(phone) == PresenceState.AWAY
+        phone_rec = await repo.get_device(phone)
+        assert phone_rec is not None
+        assert phone_rec.last_ip is None
+
+        attacker_rec = await repo.get_device(attacker)
+        assert attacker_rec is not None
+        assert attacker_rec.role == "untrusted"
+        assert attacker_rec.last_ip is None
+
+        # El teléfono llega de verdad a través de un repetidor autorizado: sí pasa a HOME.
+        via_repeater = NetworkEvent(
+            timestamp=1020.0,
+            mac=phone,
+            ip="192.168.1.50",
+            source="arp",
+            frame_mac=repeater,
+        )
+        transition = await engine.process_event(via_repeater)
+        assert transition is not None
+        assert transition.new_state == PresenceState.HOME
+        assert engine.get_device_state(phone) == PresenceState.HOME
+
+        # Una trama falsificada posterior tampoco sobrescribe `last_ip` del teléfono en HOME.
+        assert (
+            await engine.process_event(
+                NetworkEvent(
+                    timestamp=1025.0,
+                    mac=phone,
+                    ip="192.168.1.251",
+                    source="arp",
+                    frame_mac=attacker,
+                )
+            )
+            is None
+        )
+        phone_rec_after = await repo.get_device(phone)
+        assert phone_rec_after is not None
+        assert phone_rec_after.last_ip == "192.168.1.50"
+
+        # Ráfaga falsificada rotando `hwsrc` distintos desde `attacker`: sigue disparando
+        # ARP_STORM sobre `attacker` sin crear dispositivos ficticios en StateEngine.
+        for idx in range(3):
+            await engine.process_event(
+                NetworkEvent(
+                    timestamp=1026.0 + idx * 0.1,
+                    mac=f"02:de:ad:be:ef:{idx:02x}",
+                    ip=f"192.168.1.{200 + idx}",
+                    source="arp",
+                    frame_mac=attacker,
+                )
+            )
+        assert set(engine._devices) == {phone}
+        events = await repo.list_recent_events(limit=20)
+        alert_pairs = [
+            (ev["payload"]["alert_type"], ev["mac"])
+            for ev in events
+            if ev["event_type"] == "SECURITY_ALERT"
+        ]
+        assert ("NEW_DEVICE", attacker) in alert_pairs
+        assert ("ARP_STORM", attacker) in alert_pairs
+
+
+async def test_port_drift_scan_respects_concurrency_and_cancels_promptly_on_stop() -> None:
+    """El escaneo de puertos IoT limita concurrencia y se cancela de inmediato al detenerse."""
+    active = 0
+    max_active = 0
+    started_all = asyncio.Event()
+
+    async def slow_scanner(_ip: str, _ports: Sequence[int]) -> set[int]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 2:
+            started_all.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            active -= 1
+        return set()
+
+    targets = [
+        IotScanTarget(
+            mac=f"aa:bb:cc:dd:ee:{idx:02x}", ip=f"192.168.1.{60 + idx}", slug=f"iot_{idx}"
+        )
+        for idx in range(5)
+    ]
+    config = AppConfig(security=SecurityConfig(port_drift_enabled=True))
+    monitor = SecurityMonitor(
+        config,
+        port_scanner=slow_scanner,
+        iot_targets_provider=lambda: targets,
+        port_scan_concurrency=2,
+        housekeeping_interval_sec=0.05,
+    )
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    runner = asyncio.create_task(monitor.run(stop_event))
+    await asyncio.wait_for(started_all.wait(), timeout=1.0)
+    assert max_active == 2
+
+    stopped_at = loop.time()
+    stop_event.set()
+    await asyncio.wait_for(runner, timeout=1.0)
+    assert loop.time() - stopped_at < 0.5
+    assert active == 0

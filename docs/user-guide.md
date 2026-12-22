@@ -246,9 +246,10 @@ journalctl -u netpresence -f
 ```
 
 The unit grants `CAP_NET_RAW` and `CAP_NET_ADMIN` through `AmbientCapabilities`, restricts
-everything else with `CapabilityBoundingSet` and applies broad hardening: a read-only filesystem
-except `data/`, a system call filter, `NoNewPrivileges`, `PrivateTmp` and
-`MemoryDenyWriteExecute`, among others. It always restarts 5 seconds after stopping.
+everything else with `CapabilityBoundingSet`, monitors the daemon via `Type=notify` and
+`WatchdogSec=60`, and applies broad hardening: a read-only filesystem except `data/`, a system call
+filter, `NoNewPrivileges`, `PrivateTmp` and `MemoryDenyWriteExecute`, among others. It always
+restarts 5 seconds after stopping.
 
 To upgrade:
 
@@ -1338,9 +1339,10 @@ as long as the access point does not isolate clients.
 **Does it affect phones that use a VPN such as Tailscale?** No. The VPN encrypts the apps'
 traffic, but the phone stays connected to the Wi-Fi with its MAC and keeps answering ARP.
 
-**Can I run two instances?** Not against the same Home Assistant: the unique identifiers and
-discovery topics of the entities are fixed (`netpresence_...`), so the second instance would
-overwrite the first one's entities.
+**Can I run two instances?** Yes, even against the same broker and the same Home Assistant (for
+example, one per VLAN). Give each instance a distinct `mqtt.base_topic`, `mqtt.client_id` and
+`storage.db_path`: the discovery topics, entity `unique_id` values and Home Assistant virtual
+device are derived from `mqtt.base_topic` so they do not collide.
 
 **Can it run on a Raspberry Pi?** Yes, on any Linux with Python 3.12 or Docker.
 
@@ -1359,7 +1361,8 @@ joins the Wi-Fi.
 ## 15. Command-line reference
 
 ```text
-netpresence [--config PATH] [--log-level LEVEL] [--heartbeat-file PATH] [--check-config]
+netpresence [--config PATH] [--log-level LEVEL] [--heartbeat-file PATH]
+            [--check-config | --status | --events [--limit N] | --reset-baseline SLUG_OR_MAC]
 ```
 
 | Option | Default | Description |
@@ -1368,6 +1371,10 @@ netpresence [--config PATH] [--log-level LEVEL] [--heartbeat-file PATH] [--check
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 | `--heartbeat-file` | disabled | File the daemon refreshes every 15 seconds while capture is working; used by the Docker `HEALTHCHECK`. It is deleted on shutdown. |
 | `--check-config` | | Validates the configuration, prints a summary without secrets and exits. It captures no traffic. |
+| `--status` | | Reads the SQLite database in read-only mode and prints the current state of tracked devices. |
+| `--events` | | Prints recent entries from `events_log` (state changes and security alerts) in read-only mode. |
+| `--limit` | `20` | Maximum number of rows shown with `--events`. |
+| `--reset-baseline` | | Clears port and DNS baselines for an IoT device (by slug or MAC) so they are learned again. |
 
 Exit codes: `0` on a normal shutdown or with a valid configuration; `1` on a configuration or
 startup error.

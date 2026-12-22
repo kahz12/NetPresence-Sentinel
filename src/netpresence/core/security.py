@@ -158,7 +158,9 @@ class SecurityMonitor:
         arp_storm_window_sec: float = 10.0,
         scan_check_interval_sec: float = 60.0,
         housekeeping_interval_sec: float = 5.0,
+        port_scan_concurrency: int = 4,
         clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._repository = repository
@@ -173,7 +175,11 @@ class SecurityMonitor:
         self._arp_storm_window_sec = arp_storm_window_sec
         self._scan_check_interval_sec = scan_check_interval_sec
         self._housekeeping_interval_sec = housekeeping_interval_sec
+        self._port_scan_semaphore = asyncio.Semaphore(max(1, port_scan_concurrency))
         self._clock = clock
+        self._monotonic: Callable[[], float] = monotonic_clock or (
+            time.monotonic if clock is time.time else clock
+        )
         self._alert_raised_at: float | None = None
 
         self._known_macs: set[str] = {device.mac for device in config.devices}
@@ -222,6 +228,19 @@ class SecurityMonitor:
         for record in records:
             self._known_macs.add(record.mac)
         self._last_port_scan_at.update(await self._repository.list_iot_last_scans())
+
+    def _resolve_event_mono(self, event: NetworkEvent) -> float:
+        """Devuelve la marca monotónica del evento para ventanas en memoria inmunes a NTP.
+
+        En ejecución real los productores informan `event.monotonic_ts` (`time.monotonic`). Cuando
+        se inyectan eventos sin esa marca (p. ej. en pruebas con reloj virtual), se usa el reloj
+        monotónico configurado o `event.timestamp` para mantener una línea temporal coherente.
+        """
+        if event.monotonic_ts is not None:
+            return event.monotonic_ts
+        if self._monotonic is not time.monotonic:
+            return self._monotonic()
+        return event.timestamp
 
     def _cooldown_ready(self, event_type: str, mac: str, now: float) -> bool:
         key = (event_type, mac)
@@ -285,7 +304,7 @@ class SecurityMonitor:
             )
         if self._mqtt_bridge is not None:
             await self._mqtt_bridge.publish_alert(alert)
-            self._alert_raised_at = self._clock()
+            self._alert_raised_at = self._monotonic()
         if self._notifier is not None:
             # El notificador decide si va a Telegram (CRITICAL o telegram.notify_event_types).
             # Envío en segundo plano: un Telegram lento no debe congelar la FSM de presencia.
@@ -304,7 +323,7 @@ class SecurityMonitor:
         """Devuelve el sensor de problema a `OFF` si pasó `alert_hold_sec` sin alertas nuevas."""
         if self._alert_raised_at is None or self._mqtt_bridge is None:
             return False
-        current = self._clock() if now is None else now
+        current = self._monotonic() if now is None else now
         if (current - self._alert_raised_at) < self._config.security.alert_hold_sec:
             return False
         await self._mqtt_bridge.clear_alert()
@@ -316,15 +335,20 @@ class SecurityMonitor:
         return True
 
     def _is_forged_frame(self, event: NetworkEvent) -> bool:
-        return event.arp_mac_mismatch and event.frame_mac not in self._arp_proxy_macs
+        return event.is_forged_arp(self._arp_proxy_macs)
 
-    def _check_arp_mac_mismatch(self, event: NetworkEvent) -> SecurityAlert | None:
+    def _check_arp_mac_mismatch(
+        self,
+        event: NetworkEvent,
+        *,
+        event_mono: float,
+    ) -> SecurityAlert | None:
         """Emite ARP_MAC_MISMATCH si la MAC declarada en el ARP no es la que envió la trama."""
         if event.frame_mac is None or not self._is_forged_frame(event):
             return None
         # El cooldown se aplica al emisor de la trama: un repetidor que aún no figura en
         # `arp_proxy_macs` da un aviso por minuto en total y no uno por cada cliente.
-        if not self._cooldown_ready("ARP_MAC_MISMATCH", event.frame_mac, event.timestamp):
+        if not self._cooldown_ready("ARP_MAC_MISMATCH", event.frame_mac, event_mono):
             return None
         return SecurityAlert(
             severity="WARNING",
@@ -340,7 +364,12 @@ class SecurityMonitor:
             timestamp=event.timestamp,
         )
 
-    def _check_ip_owner(self, event: NetworkEvent) -> SecurityAlert | None:
+    def _check_ip_owner(
+        self,
+        event: NetworkEvent,
+        *,
+        event_mono: float,
+    ) -> SecurityAlert | None:
         """Emite IP_SPOOF si un ARP reclama una IP que pertenece a otra MAC, y aprende dueños.
 
         Hay dos casos: una IP fija declarada en config.yaml, que nunca cambia de dueño (CRITICAL),
@@ -354,7 +383,7 @@ class SecurityMonitor:
         forged = self._is_forged_frame(event)
         if owner is not None and owner.mac == event.mac:
             if not forged:
-                owner.last_seen = max(owner.last_seen, event.timestamp)
+                owner.last_seen = max(owner.last_seen, event_mono)
             return None
 
         # Solo el ARP reclama una IP ante la red. Un DHCP REQUEST lleva la dirección que el cliente
@@ -363,15 +392,15 @@ class SecurityMonitor:
             return None
 
         if owner is None or (
-            not owner.static and (event.timestamp - owner.last_seen) >= self._ip_conflict_window_sec
+            not owner.static and (event_mono - owner.last_seen) >= self._ip_conflict_window_sec
         ):
             if not forged and ipaddress.IPv4Address(event.ip) in self._subnet:
-                self._ip_owners[event.ip] = _IpOwner(mac=event.mac, last_seen=event.timestamp)
+                self._ip_owners[event.ip] = _IpOwner(mac=event.mac, last_seen=event_mono)
             return None
 
         # La clave incluye la IP: un ataque de intermediario reclama con la misma MAC la dirección
         # de sus dos víctimas y ambas deben alertar.
-        if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{event.ip}", event.timestamp):
+        if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{event.ip}", event_mono):
             return None
         return SecurityAlert(
             severity="CRITICAL" if owner.static else "WARNING",
@@ -388,51 +417,70 @@ class SecurityMonitor:
             timestamp=event.timestamp,
         )
 
-    async def inspect_event(self, event: NetworkEvent) -> list[SecurityAlert]:
+    async def inspect_event(
+        self,
+        event: NetworkEvent,
+        *,
+        persist_new_device: bool = True,
+    ) -> list[SecurityAlert]:
         """Inspecciona un evento de red para detectar intrusos, spoofing y tormentas ARP."""
+        event_mono = self._resolve_event_mono(event)
         alerts: list[SecurityAlert] = [
             alert
-            for alert in (self._check_arp_mac_mismatch(event), self._check_ip_owner(event))
+            for alert in (
+                self._check_arp_mac_mismatch(event, event_mono=event_mono),
+                self._check_ip_owner(event, event_mono=event_mono),
+            )
             if alert is not None
         ]
+
+        forged = self._is_forged_frame(event)
+        # En tramas ARP falsificadas (`hwsrc != Ether.src` fuera de `arp_proxy_macs`), la identidad
+        # real en la red física es `frame_mac` y `psrc` no es fiable: evaluar NEW_DEVICE y ARP_STORM
+        # sobre `sender_mac` impide evadir ambas reglas rotando `hwsrc` falsos.
+        sender_mac = event.frame_mac if (forged and event.frame_mac is not None) else event.mac
+        sender_ip = None if forged else event.ip
 
         # Dispositivos desconocidos: la primera vez que aparece una MAC que no está en config.yaml
         # ni en SQLite se registra como `untrusted` y se emite NEW_DEVICE una única vez, salvo que
         # StateEngine la expulse por antigüedad (`forget_macs`) y reaparezca. La caché
         # `_known_macs` evita consultar SQLite en cada paquete de dispositivos ya vistos.
-        if self._config.security.detect_unknown_macs and event.mac not in self._known_macs:
+        if self._config.security.detect_unknown_macs and sender_mac not in self._known_macs:
             existing = (
-                await self._repository.get_device(event.mac)
+                await self._repository.get_device(sender_mac)
                 if self._repository is not None
                 else None
             )
-            self._known_macs.add(event.mac)
+            self._known_macs.add(sender_mac)
             if existing is None:
-                randomized = is_randomized_mac(event.mac)
-                vendor = lookup_vendor(event.mac)
-                if self._repository is not None:
+                randomized = is_randomized_mac(sender_mac)
+                vendor = lookup_vendor(sender_mac)
+                if persist_new_device and self._repository is not None:
                     await self._repository.upsert_device(
-                        mac=event.mac,
+                        mac=sender_mac,
                         timestamp=event.timestamp,
                         role="untrusted",
                         vendor=vendor,
-                        last_ip=event.ip,
-                        hostname=event.hostname,
+                        last_ip=sender_ip,
+                        hostname=None if forged else event.hostname,
                         is_randomized=randomized,
-                        state=PresenceState.HOME,
+                        state=PresenceState.AWAY if forged else PresenceState.HOME,
                     )
+                details: dict[str, object] = {
+                    "is_randomized_mac": randomized,
+                    "vendor": vendor,
+                    "source": event.source,
+                    "hostname": None if forged else event.hostname,
+                }
+                if forged:
+                    details["forged_arp_mac"] = event.mac
                 alerts.append(
                     SecurityAlert(
                         severity="WARNING",
                         event_type="NEW_DEVICE",
-                        mac=event.mac,
-                        ip=event.ip,
-                        details={
-                            "is_randomized_mac": randomized,
-                            "vendor": vendor,
-                            "source": event.source,
-                            "hostname": event.hostname,
-                        },
+                        mac=sender_mac,
+                        ip=sender_ip,
+                        details=details,
                         timestamp=event.timestamp,
                     )
                 )
@@ -444,21 +492,21 @@ class SecurityMonitor:
             # `run` ya poda este mapa cada `housekeeping_interval_sec`; el umbral lo acota también
             # si entre dos pasadas aparece una ráfaga de MACs distintas (p. ej. un flood ARP).
             if len(self._arp_timestamps) > 256:
-                self.prune_stale_state(event.timestamp)
-            window = self._arp_timestamps.setdefault(event.mac, deque())
-            window.append(event.timestamp)
-            cutoff = event.timestamp - self._arp_storm_window_sec
+                self.prune_stale_state(event_mono)
+            window = self._arp_timestamps.setdefault(sender_mac, deque())
+            window.append(event_mono)
+            cutoff = event_mono - self._arp_storm_window_sec
             while window and window[0] < cutoff:
                 window.popleft()
             if len(window) >= self._arp_storm_threshold and self._cooldown_ready(
-                "ARP_STORM", event.mac, event.timestamp
+                "ARP_STORM", sender_mac, event_mono
             ):
                 alerts.append(
                     SecurityAlert(
                         severity="WARNING",
                         event_type="ARP_STORM",
-                        mac=event.mac,
-                        ip=event.ip,
+                        mac=sender_mac,
+                        ip=sender_ip,
                         details={
                             "packet_count": len(window),
                             "window_sec": self._arp_storm_window_sec,
@@ -549,28 +597,39 @@ class SecurityMonitor:
         await self._dispatch_alert(alert)
         return alert
 
-    async def scan_due_iot_devices(self) -> list[SecurityAlert]:
-        """Escanea los dispositivos IoT en línea cuyo intervalo diario haya vencido."""
+    async def scan_due_iot_devices(
+        self,
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> list[SecurityAlert]:
+        """Escanea con concurrencia acotada los dispositivos IoT en línea cuyo intervalo venció."""
         if not self._config.security.port_drift_enabled or self._iot_targets_provider is None:
             return []
 
         now = self._clock()
         interval_sec = self._config.security.port_drift_interval_hours * 3600.0
-        emitted: list[SecurityAlert] = []
-
-        for target in self._iot_targets_provider():
+        due_targets = [
+            target
+            for target in self._iot_targets_provider()
             # Solo dispositivos activos (HOME): uno en GRACE puede estar dormido y produciría una
             # línea base vacía que luego dispararía PORT_DRIFT falsos. Se escanea al volver.
-            if target.state != PresenceState.HOME:
-                continue
-            last_scan = self._last_port_scan_at.get(target.mac)
-            if last_scan is not None and (now - last_scan) < interval_sec:
-                continue
-            alert = await self.scan_iot_ports(target.ip, target.mac)
-            if alert is not None:
-                emitted.append(alert)
+            if target.state == PresenceState.HOME
+            and (
+                (last_scan := self._last_port_scan_at.get(target.mac)) is None
+                or (now - last_scan) >= interval_sec
+            )
+        ]
+        if not due_targets:
+            return []
 
-        return emitted
+        async def _scan_one(target: IotScanTarget) -> SecurityAlert | None:
+            async with self._port_scan_semaphore:
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                return await self.scan_iot_ports(target.ip, target.mac)
+
+        results = await asyncio.gather(*(_scan_one(target) for target in due_targets))
+        return [alert for alert in results if alert is not None]
 
     async def inspect_dns_queries(self, queries: Sequence[DnsQueryEntry]) -> list[SecurityAlert]:
         """Correlaciona logs DNS con dispositivos IoT activos y detecta dominios anómalos."""
@@ -605,8 +664,9 @@ class SecurityMonitor:
             #   CRITICAL de inmediato incluso durante el aprendizaje y se excluyen de
             #   `benign_entries` para no contaminar nunca la línea base.
             # - Los dominios benignos alimentan la línea base durante `learning_period_hours`;
-            #   pasada esa ventana, cada dominio inédito genera un único WARNING (`new_domain`) y
-            #   se incorpora al conjunto conocido para no repetir la alerta en el mismo lote.
+            #   pasada esa ventana, todos los dominios inéditos de un mismo lote se incorporan al
+            #   conjunto conocido y se agrupan en un único WARNING (`new_domain`) protegido por
+            #   cooldown por dispositivo, evitando ráfagas de rearmes MQTT ante CDNs rotativos.
             benign_entries: list[DnsQueryEntry] = []
             for entry in device_entries:
                 suspicious_reason = classify_suspicious_domain(entry.domain, suspicious_suffixes)
@@ -647,6 +707,7 @@ class SecurityMonitor:
                     baseline_started_at, known_domains = mem_entry[0], set(mem_entry[1])
 
             domains_to_record: set[str] = set()
+            new_domain_entries: list[DnsQueryEntry] = []
             earliest_ts = min(item.timestamp for item in benign_entries)
             latest_ts = max(item.timestamp for item in benign_entries)
 
@@ -658,22 +719,31 @@ class SecurityMonitor:
                 domains_to_record.add(entry.domain)
                 if not in_learning and entry.domain not in known_domains:
                     known_domains.add(entry.domain)
-                    alerts.append(
-                        SecurityAlert(
-                            severity="WARNING",
-                            event_type="DNS_ANOMALY",
-                            mac=target.mac,
-                            ip=target.ip,
-                            details={
-                                "slug": target.slug,
-                                "domain": entry.domain,
-                                "query_type": entry.query_type,
-                                "blocked_by_resolver": entry.blocked,
-                                "reason": "new_domain",
-                            },
-                            timestamp=entry.timestamp,
-                        )
+                    new_domain_entries.append(entry)
+
+            if new_domain_entries and self._cooldown_ready(
+                "DNS_ANOMALY_NEW_DOMAIN",
+                target.mac,
+                new_domain_entries[-1].timestamp,
+            ):
+                first = new_domain_entries[0]
+                alerts.append(
+                    SecurityAlert(
+                        severity="WARNING",
+                        event_type="DNS_ANOMALY",
+                        mac=target.mac,
+                        ip=target.ip,
+                        details={
+                            "slug": target.slug,
+                            "domain": first.domain,
+                            "domains": [item.domain for item in new_domain_entries],
+                            "query_type": first.query_type,
+                            "blocked_by_resolver": any(item.blocked for item in new_domain_entries),
+                            "reason": "new_domain",
+                        },
+                        timestamp=new_domain_entries[-1].timestamp,
                     )
+                )
 
             if self._repository is not None:
                 await self._repository.record_iot_dns_domains(
@@ -704,25 +774,42 @@ class SecurityMonitor:
         else:
             logger.info("Escaneo de port drift IoT deshabilitado por configuración")
 
-        loop = asyncio.get_running_loop()
         last_scan_check: float | None = None
-        while not stop_event.is_set():
-            now = self._clock()
-            self.prune_stale_state(now)
-            self.refresh_host_binding(now)
-            await self.clear_expired_alert(now)
-            # Cadencia con reloj monotónico: un ajuste NTP no debe pausar ni duplicar escaneos.
-            if port_drift_enabled and (
-                last_scan_check is None
-                or (loop.time() - last_scan_check) >= self._scan_check_interval_sec
-            ):
-                last_scan_check = loop.time()
-                await self.scan_due_iot_devices()
-            try:
-                await asyncio.wait_for(
-                    stop_event.wait(),
-                    timeout=self._housekeeping_interval_sec,
-                )
-            except TimeoutError:
-                continue
-            return
+        scan_task: asyncio.Task[list[SecurityAlert]] | None = None
+        try:
+            while not stop_event.is_set():
+                mono_now = self._monotonic()
+                self.prune_stale_state(mono_now)
+                self.refresh_host_binding(mono_now)
+                await self.clear_expired_alert(mono_now)
+                if scan_task is not None and scan_task.done():
+                    if not scan_task.cancelled() and (exc := scan_task.exception()) is not None:
+                        logger.warning("Error durante el escaneo de port drift IoT: %s", exc)
+                    scan_task = None
+                # Cadencia con reloj monotónico: un ajuste NTP no debe pausar ni duplicar escaneos.
+                # Se ejecuta en segundo plano para no bloquear el housekeeping ni el apagado limpio.
+                if (
+                    port_drift_enabled
+                    and scan_task is None
+                    and (
+                        last_scan_check is None
+                        or (mono_now - last_scan_check) >= self._scan_check_interval_sec
+                    )
+                ):
+                    last_scan_check = mono_now
+                    scan_task = asyncio.create_task(
+                        self.scan_due_iot_devices(stop_event=stop_event)
+                    )
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self._housekeeping_interval_sec,
+                    )
+                except TimeoutError:
+                    continue
+                return
+        finally:
+            if scan_task is not None and not scan_task.done():
+                scan_task.cancel()
+            if scan_task is not None:
+                await asyncio.gather(scan_task, return_exceptions=True)

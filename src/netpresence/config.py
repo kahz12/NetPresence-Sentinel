@@ -130,6 +130,15 @@ class NetworkConfig(BaseModel):
     def _validate_bpf_filter(cls, value: str) -> str:
         return _validate_non_empty_str(value, "bpf_filter")
 
+    @model_validator(mode="after")
+    def _validate_gateway_in_subnet(self) -> Self:
+        subnet = ipaddress.IPv4Network(self.subnet)
+        if ipaddress.IPv4Address(self.gateway_ip) not in subnet:
+            raise ValueError(
+                f"network.gateway_ip {self.gateway_ip} no pertenece a network.subnet {self.subnet}"
+            )
+        return self
+
 
 class PresenceConfig(BaseModel):
     """Umbrales de histéresis y sondeo activo para la FSM de presencia."""
@@ -421,6 +430,18 @@ class AppConfig(BaseModel):
                     "su MAC no coincide con network.gateway_mac"
                 )
             owners[device.static_ip] = device.slug
+        return self
+
+    @model_validator(mode="after")
+    def _validate_device_grace_periods(self) -> Self:
+        # Garantiza al menos un ciclo de sondeo activo en GRACE también para overrides por equipo.
+        probe_interval = self.presence.probe_interval_sec
+        for device in self.devices:
+            if device.grace_period_sec is not None and device.grace_period_sec <= probe_interval:
+                raise ValueError(
+                    f"grace_period_sec de '{device.slug}' ({device.grace_period_sec}s) debe ser "
+                    f"mayor que presence.probe_interval_sec ({probe_interval}s)"
+                )
         return self
 
     @model_validator(mode="after")

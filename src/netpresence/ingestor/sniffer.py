@@ -154,7 +154,12 @@ def _extract_mdns_hostname(dns_layer: Any) -> str | None:
     return None
 
 
-def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | None:
+def parse_packet(
+    packet: Any,
+    *,
+    now: float | None = None,
+    monotonic_now: float | None = None,
+) -> NetworkEvent | None:
     """Convierte un paquete Scapy (ARP, DHCP o mDNS) en un `NetworkEvent` inmutable."""
     timestamp = time.time() if now is None else now
 
@@ -178,6 +183,7 @@ def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | Non
             hostname=None,
             is_gratuitous_arp=is_gratuitous,
             frame_mac=frame_mac,
+            monotonic_ts=monotonic_now,
         )
 
     if packet.haslayer(DHCP) and packet.haslayer(BOOTP):
@@ -218,6 +224,7 @@ def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | Non
             source="dhcp",
             hostname=hostname,
             is_gratuitous_arp=False,
+            monotonic_ts=monotonic_now,
         )
 
     if packet.haslayer(UDP):
@@ -237,6 +244,7 @@ def parse_packet(packet: Any, *, now: float | None = None) -> NetworkEvent | Non
                 source="mdns",
                 hostname=hostname,
                 is_gratuitous_arp=False,
+                monotonic_ts=monotonic_now,
             )
 
     return None
@@ -274,6 +282,7 @@ class PacketSniffer:
         supervise_interval_sec: float = 2.0,
         reconnect_initial_sec: float = 1.0,
         reconnect_max_sec: float = 30.0,
+        start_timeout_sec: float = 3.0,
         interface_mac: str | None = None,
     ) -> None:
         self._config = config
@@ -284,6 +293,7 @@ class PacketSniffer:
         self._supervise_interval_sec = supervise_interval_sec
         self._reconnect_initial_sec = reconnect_initial_sec
         self._reconnect_max_sec = reconnect_max_sec
+        self._start_timeout_sec = start_timeout_sec
         self._backend: SnifferBackendProtocol | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -321,13 +331,20 @@ class PacketSniffer:
 
         # `AsyncSniffer` abre el socket BPF en su hilo secundario y activa `started_event` solo si
         # lo consigue. Sin `CAP_NET_RAW` o con una interfaz inexistente, el hilo termina sin
-        # activarlo: la espera vence al cabo de 1 s y la causa queda en `backend.exception`.
-        await asyncio.to_thread(started_event.wait, 1.0)
+        # activarlo: la espera vence al cabo de `start_timeout_sec` y la causa queda en
+        # `backend.exception`. Si vence sin excepción o `running` sigue falso, se limpia y falla.
+        started = await asyncio.to_thread(started_event.wait, self._start_timeout_sec)
         if backend.exception is not None:
             self._backend = None
             raise RuntimeError(
                 f"Error al iniciar captura BPF en {self._config.interface}: {backend.exception}"
             ) from backend.exception
+        if not started or not backend.running:
+            await self.stop()
+            raise RuntimeError(
+                f"La captura BPF en {self._config.interface} no quedó activa tras "
+                f"{self._start_timeout_sec:.1f}s"
+            )
 
         logger.info(
             "Captura pasiva BPF iniciada en interfaz %s (filtro=%r, MAC propia ignorada=%s)",
@@ -339,7 +356,7 @@ class PacketSniffer:
     def _on_packet(self, packet: Any) -> None:
         """Callback ejecutado en el hilo de Scapy; encola de forma thread-safe en asyncio."""
         try:
-            event = parse_packet(packet)
+            event = parse_packet(packet, monotonic_now=time.monotonic())
         except Exception:
             logger.debug("Error al parsear paquete capturado", exc_info=True)
             return

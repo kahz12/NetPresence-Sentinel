@@ -35,6 +35,7 @@ jobs:
         python-version:
           - "3.12"
           - "3.13"
+          - "3.14"
 
     steps:
       - name: Descargar repositorio
@@ -60,8 +61,8 @@ jobs:
       - name: Verificar tipado estricto con Mypy
         run: mypy
 
-      - name: Ejecutar suite de pruebas con Pytest
-        run: pytest -v
+      - name: Ejecutar suite de pruebas con Pytest y cobertura
+        run: pytest -v --cov=netpresence --cov-report=term-missing
 
       - name: Validar plantilla de configuración con el CLI
         run: netpresence --config config.example.yaml --check-config

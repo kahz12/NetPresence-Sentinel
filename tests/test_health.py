@@ -2,12 +2,13 @@
 
 import asyncio
 import os
+import socket
 import time
 from pathlib import Path
 
 import pytest
 
-from netpresence.health import heartbeat_age, main, run_heartbeat
+from netpresence.health import has_systemd_notify, heartbeat_age, main, run_heartbeat, sd_notify
 
 
 async def test_heartbeat_follows_daemon_health_and_is_removed_on_stop(tmp_path: Path) -> None:
@@ -75,3 +76,46 @@ def test_health_check_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert main([str(path), "--max-age", "60"]) == 1
     assert "UNHEALTHY: último heartbeat hace" in capsys.readouterr().err
     assert main([str(path), "--max-age", "300"]) == 0
+
+
+async def test_sd_notify_watchdog_and_stopping_over_unix_socket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Envía READY=1, WATCHDOG=1 y STOPPING=1 a `NOTIFY_SOCKET` sin dependencias externas."""
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    assert has_systemd_notify() is False
+    assert sd_notify("READY=1") is False
+
+    sock_path = tmp_path / "notify.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+        server.bind(str(sock_path))
+        server.settimeout(1.0)
+        monkeypatch.setenv("NOTIFY_SOCKET", str(sock_path))
+        assert has_systemd_notify() is True
+        assert sd_notify("READY=1") is True
+        assert server.recv(64) == b"READY=1"
+
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(
+            run_heartbeat(
+                None,
+                stop_event,
+                lambda: True,
+                interval_sec=0.01,
+                notify_systemd=True,
+            )
+        )
+        first = await asyncio.to_thread(server.recv, 64)
+        assert first == b"WATCHDOG=1"
+
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=1.0)
+        received: list[bytes] = []
+        server.settimeout(0.05)
+        while True:
+            try:
+                received.append(server.recv(64))
+            except TimeoutError:
+                break
+        assert b"STOPPING=1" in received

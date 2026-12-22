@@ -119,6 +119,48 @@ async def test_repository_wal_mode_upsert_coalesce_and_events(tmp_path: Path) ->
         assert events[0]["payload"]["new_state"] == "AWAY"
 
 
+async def test_repository_batch_commits_once_and_prunes_iot_baselines(tmp_path: Path) -> None:
+    """Valida atomicidad de `batch()`, poda de baselines huérfanas/antiguas y reset por MAC."""
+    active_iot = "aa:bb:cc:dd:ee:20"
+    retired_iot = "aa:bb:cc:dd:ee:21"
+    db_path = tmp_path / "batch_prune.db"
+
+    async with DeviceRepository(db_path) as repo:
+        # Un fallo dentro de `batch()` revierte todo el bloque atómicamente.
+        with pytest.raises(RuntimeError, match="fallo simulado"):
+            async with repo.batch():
+                await repo.upsert_device(mac=active_iot, timestamp=1000.0, role="iot")
+                raise RuntimeError("fallo simulado")
+        assert await repo.get_device(active_iot) is None
+
+        # Escrituras válidas en `batch()` se confirman juntas al salir.
+        async with repo.batch():
+            await repo.save_iot_port_baseline(active_iot, {80, 554}, 1000.0)
+            await repo.save_iot_port_baseline(retired_iot, {22}, 1000.0)
+            await repo.record_iot_dns_domains(active_iot, {"old.cdn.example"}, 1000.0)
+            await repo.record_iot_dns_domains(active_iot, {"fresh.vendor.example"}, 5000.0)
+            await repo.record_iot_dns_domains(retired_iot, {"retired.example"}, 5000.0)
+
+        # Poda de baselines huérfanas: elimina las de `retired_iot` y conserva las de `active_iot`.
+        assert await repo.prune_orphan_iot_baselines([active_iot]) == 4
+        has_retired, _ports, _ts = await repo.get_iot_port_baseline(retired_iot)
+        assert has_retired is False
+        assert await repo.get_iot_dns_baseline(retired_iot) == (None, set())
+
+        # Poda de dominios antiguos: borra `old.cdn.example` preservando el ancla `__baseline__`.
+        assert await repo.prune_iot_dns_baseline(older_than_ts=2000.0) == 1
+        started_at, domains = await repo.get_iot_dns_baseline(active_iot)
+        assert started_at == 1000.0
+        assert domains == {"fresh.vendor.example"}
+
+        # Reset explícito de un dispositivo: elimina ambas tablas para esa MAC.
+        ports_removed, dns_removed = await repo.reset_iot_baselines(active_iot)
+        assert ports_removed == 3
+        assert dns_removed == 2
+        assert await repo.get_iot_port_baseline(active_iot) == (False, set(), None)
+        assert await repo.get_iot_dns_baseline(active_iot) == (None, set())
+
+
 def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     """Valida parseo de frames Scapy reales (ARP, Gratuitous ARP, DHCP, mDNS) y filtros."""
     # ARP gratuito (IP de origen igual a la de destino): un equipo anuncia su propia IP,
@@ -305,6 +347,46 @@ async def test_packet_sniffer_threadsafe_handoff_and_startup_error() -> None:
         await failing_sniffer.start()
 
 
+async def test_packet_sniffer_fails_fast_when_startup_times_out_without_exception() -> None:
+    """Si el backend no queda activo dentro de `start_timeout_sec`, limpia y lanza RuntimeError."""
+    queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
+
+    class _HungBackend:
+        def __init__(self) -> None:
+            self.running = False
+            self.exception: Exception | None = None
+            self.stopped = False
+
+        def start(self) -> None:
+            # Simula un hilo que nunca activa `started_event` ni publica excepción.
+            return None
+
+        def stop(self, join: bool = True) -> None:
+            self.stopped = True
+
+    created: list[_HungBackend] = []
+
+    def hung_factory(
+        _cfg: NetworkConfig,
+        _on_packet: Callable[[Any], None],
+        _on_started: Callable[[], None],
+    ) -> SnifferBackendProtocol:
+        backend = _HungBackend()
+        created.append(backend)
+        return backend
+
+    sniffer = PacketSniffer(
+        NetworkConfig(),
+        queue,
+        sniffer_factory=hung_factory,
+        start_timeout_sec=0.05,
+    )
+    with pytest.raises(RuntimeError, match="no quedó activa"):
+        await sniffer.start()
+    assert sniffer.is_capturing is False
+    assert len(created) == 1
+
+
 async def test_active_prober_interval_and_probe_event_emission() -> None:
     """Valida primer sondeo inmediato en GRACE, respeto de probe_interval_sec y evento `probe`."""
     now = 1000.0
@@ -417,7 +499,7 @@ async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
         return [(ip, alive[ip]) for ip in ips if ip in alive]
 
     prober = ActiveProber(
-        NetworkConfig(subnet="192.168.50.0/29"),
+        NetworkConfig(subnet="192.168.50.0/29", gateway_ip="192.168.50.1"),
         PresenceConfig(sweep_rate_pps=4),
         queue,
         sweep_transport=fake_sweep,
@@ -451,7 +533,7 @@ async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
         return []
 
     stopping = ActiveProber(
-        NetworkConfig(subnet="192.168.50.0/29"),
+        NetworkConfig(subnet="192.168.50.0/29", gateway_ip="192.168.50.1"),
         PresenceConfig(sweep_rate_pps=4),
         queue,
         sweep_transport=stopping_sweep,
@@ -475,7 +557,7 @@ async def test_active_prober_run_schedules_soft_sweep() -> None:
 
     stop_event = asyncio.Event()
     prober = ActiveProber(
-        NetworkConfig(subnet="192.168.50.0/30"),
+        NetworkConfig(subnet="192.168.50.0/30", gateway_ip="192.168.50.1"),
         PresenceConfig(),
         queue,
         sweep_transport=fake_sweep,
@@ -488,7 +570,7 @@ async def test_active_prober_run_schedules_soft_sweep() -> None:
     assert calls == 1
 
     disabled = ActiveProber(
-        NetworkConfig(subnet="192.168.50.0/30"),
+        NetworkConfig(subnet="192.168.50.0/30", gateway_ip="192.168.50.1"),
         PresenceConfig(sweep_enabled=False),
         queue,
         sweep_transport=fake_sweep,

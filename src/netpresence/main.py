@@ -3,10 +3,13 @@
 import argparse
 import asyncio
 import contextlib
+import json
 import logging
 import signal
+import time
 from collections import Counter
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -18,11 +21,11 @@ from netpresence.bridge.notifier import TelegramNotifier
 from netpresence.config import AppConfig, load_config
 from netpresence.core.security import PortScanner, SecurityMonitor
 from netpresence.core.state_engine import StateEngine
-from netpresence.health import run_heartbeat
+from netpresence.health import has_systemd_notify, run_heartbeat, sd_notify
 from netpresence.ingestor.dns_collector import DnsLogCollector
 from netpresence.ingestor.prober import ActiveProber, ProbeTransport, SweepTransport
 from netpresence.ingestor.sniffer import PacketSniffer, SnifferFactory
-from netpresence.models import NetworkEvent
+from netpresence.models import NetworkEvent, PresenceState, normalize_mac
 from netpresence.storage.repository import DeviceRepository
 
 logger = logging.getLogger(__name__)
@@ -69,7 +72,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Docker (`python -m netpresence.health <archivo>`). Por defecto, desactivado."
         ),
     )
-    parser.add_argument(
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
         "--check-config",
         action="store_true",
         help=(
@@ -77,7 +81,120 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(código 0 si es válido, 1 si no). No captura tráfico."
         ),
     )
+    actions.add_argument(
+        "--status",
+        action="store_true",
+        help=(
+            "Consulta la base SQLite en solo lectura y muestra el estado actual de los "
+            "dispositivos registrados sin interferir con el demonio."
+        ),
+    )
+    actions.add_argument(
+        "--events",
+        action="store_true",
+        help=(
+            "Consulta los últimos registros de `events_log` (transiciones y alertas de seguridad) "
+            "en solo lectura. Usa `--limit` para ajustar la cantidad."
+        ),
+    )
+    actions.add_argument(
+        "--reset-baseline",
+        metavar="SLUG_O_MAC",
+        default=None,
+        help=(
+            "Elimina las líneas base de puertos y DNS de un dispositivo IoT (por slug de "
+            "config.yaml o MAC) para reaprenderlas desde cero."
+        ),
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Número máximo de filas a mostrar con `--events` (por defecto: 20).",
+    )
     return parser
+
+
+def _format_utc(timestamp: float) -> str:
+    if timestamp <= 0.0:
+        return "nunca"
+    return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+async def format_status_report(config: AppConfig) -> str:
+    """Lee `devices` en solo lectura y devuelve un resumen tabular del inventario en LAN."""
+    async with DeviceRepository(config.storage.db_path, read_only=True) as repo:
+        records = await repo.list_devices()
+
+    if not records:
+        return f"Sin dispositivos registrados en {config.storage.db_path}"
+
+    state_order = {PresenceState.HOME: 0, PresenceState.GRACE: 1, PresenceState.AWAY: 2}
+    ordered = sorted(
+        records,
+        key=lambda rec: (state_order[rec.state], rec.role, rec.slug or rec.mac),
+    )
+    counts = Counter(rec.state for rec in ordered)
+    untrusted_online = sum(
+        1
+        for rec in ordered
+        if rec.role == "untrusted" and rec.state in (PresenceState.HOME, PresenceState.GRACE)
+    )
+    lines = [
+        f"Estado de dispositivos ({config.storage.db_path}): "
+        f"total={len(ordered)}, HOME={counts[PresenceState.HOME]}, "
+        f"GRACE={counts[PresenceState.GRACE]}, AWAY={counts[PresenceState.AWAY]}, "
+        f"untrusted_online={untrusted_online}"
+    ]
+    for rec in ordered:
+        label = rec.slug or "-"
+        ip_text = rec.last_ip or "-"
+        vendor_text = rec.vendor or ("MAC aleatoria" if rec.is_randomized else "-")
+        lines.append(
+            f"  [{rec.state.value:<5}] {rec.role:<9} {label:<18} {rec.mac}  "
+            f"{ip_text:<15} {vendor_text} (última vez: {_format_utc(rec.last_seen)})"
+        )
+    return "\n".join(lines)
+
+
+async def format_events_report(config: AppConfig, *, limit: int = 20) -> str:
+    """Lee las últimas filas de `events_log` en solo lectura y las formatea para terminal."""
+    if limit <= 0:
+        raise ValueError("--limit debe ser mayor que 0")
+    async with DeviceRepository(config.storage.db_path, read_only=True) as repo:
+        events = await repo.list_recent_events(limit=limit)
+
+    if not events:
+        return f"Sin eventos registrados en {config.storage.db_path}"
+
+    lines = [f"Últimos {len(events)} eventos ({config.storage.db_path}):"]
+    for event in events:
+        ts_text = _format_utc(float(event["timestamp"]))
+        payload = json.dumps(event["payload"], ensure_ascii=False, sort_keys=True)
+        lines.append(f"  {ts_text} | {event['event_type']:<14} | {event['mac']} | {payload}")
+    return "\n".join(lines)
+
+
+async def reset_device_baseline(config: AppConfig, target: str) -> str:
+    """Elimina líneas base de puertos y DNS para el slug o MAC indicado en SQLite."""
+    cleaned = target.strip()
+    by_slug = {device.slug: device.mac for device in config.devices}
+    if cleaned in by_slug:
+        mac = by_slug[cleaned]
+        label = f"{cleaned} ({mac})"
+    else:
+        mac = normalize_mac(cleaned)
+        label = mac
+
+    if not config.storage.db_path.is_file():
+        raise FileNotFoundError(f"Base de datos no encontrada: {config.storage.db_path}")
+
+    async with DeviceRepository(config.storage.db_path) as repo:
+        ports_removed, dns_removed = await repo.reset_iot_baselines(mac)
+    return (
+        f"Líneas base reiniciadas para {label}: "
+        f"{ports_removed} filas de puertos y {dns_removed} filas DNS eliminadas."
+    )
 
 
 def describe_config(config: AppConfig, path: Path) -> str:
@@ -214,15 +331,7 @@ async def run_daemon(
         event_queue,
         sniffer_factory=sniffer_factory,
     )
-    dns_collector: DnsLogCollector | None = (
-        DnsLogCollector(
-            config.dns,
-            on_queries=security_monitor.inspect_dns_queries,
-            transport=dns_transport,
-        )
-        if config.dns.enabled
-        else None
-    )
+    dns_collector: DnsLogCollector | None = None
 
     try:
         # Secuencia de arranque deliberadamente secuencial antes de lanzar el TaskGroup: valida de
@@ -233,6 +342,58 @@ async def run_daemon(
         await state_engine.initialize()
         await sniffer.start()
         security_monitor.set_host_binding_provider(sniffer.host_binding)
+        # Bajo systemd (`Type=notify`), `READY=1` solo se emite tras validar SQLite y abrir el
+        # socket BPF; a partir de aquí `run_heartbeat` mantiene el watchdog con `WATCHDOG=1`.
+        systemd_notify = has_systemd_notify()
+        if systemd_notify:
+            sd_notify("READY=1")
+        if config.dns.enabled:
+            # Se restaura el cursor DNS persistido solo si cae dentro de la última ventana
+            # `poll_interval_sec`. Si el demonio estuvo detenido más tiempo, se descartan el cursor
+            # y las firmas previas para no cruzar consultas antiguas con concesiones DHCP nuevas.
+            saved_cursor_raw = await repository.get_daemon_state("dns_cursor_ts")
+            saved_cursor = 0.0
+            saved_seen: list[tuple[str, str, str]] = []
+            if saved_cursor_raw is not None:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(saved_cursor_raw)
+                    if isinstance(parsed, dict):
+                        saved_cursor = float(parsed.get("ts", 0.0))
+                        raw_seen = parsed.get("seen", [])
+                        if isinstance(raw_seen, list):
+                            saved_seen = [
+                                (str(item[0]), str(item[1]), str(item[2]))
+                                for item in raw_seen
+                                if isinstance(item, list) and len(item) == 3
+                            ]
+                    elif isinstance(parsed, int | float):
+                        saved_cursor = float(parsed)
+            floor_cursor = max(0.0, time.time() - config.dns.poll_interval_sec)
+            if saved_cursor >= floor_cursor:
+                initial_cursor = saved_cursor
+                initial_seen = saved_seen
+            else:
+                initial_cursor = floor_cursor
+                initial_seen = []
+
+            async def _persist_dns_cursor(cursor_ts: float) -> None:
+                assert dns_collector is not None
+                payload = json.dumps(
+                    {
+                        "ts": cursor_ts,
+                        "seen": [list(sig) for sig in sorted(dns_collector.seen_at_cursor)],
+                    }
+                )
+                await repository.set_daemon_state("dns_cursor_ts", payload)
+
+            dns_collector = DnsLogCollector(
+                config.dns,
+                on_queries=security_monitor.inspect_dns_queries,
+                transport=dns_transport,
+                initial_cursor_ts=initial_cursor,
+                initial_seen_at_cursor=initial_seen,
+                on_cursor_advanced=_persist_dns_cursor,
+            )
 
         async with asyncio.TaskGroup() as task_group:
             task_group.create_task(mqtt_bridge.connect_and_run(managed_stop))
@@ -243,13 +404,14 @@ async def run_daemon(
             task_group.create_task(sniffer.supervise(managed_stop))
             if dns_collector is not None:
                 task_group.create_task(dns_collector.run(managed_stop))
-            if heartbeat_file is not None:
+            if heartbeat_file is not None or systemd_notify:
                 task_group.create_task(
                     run_heartbeat(
                         heartbeat_file,
                         managed_stop,
                         lambda: sniffer.is_capturing,
                         interval_sec=heartbeat_interval_sec,
+                        notify_systemd=systemd_notify,
                     )
                 )
     finally:
@@ -274,6 +436,15 @@ def cli(argv: Sequence[str] | None = None) -> None:
     try:
         if args.check_config:
             print(describe_config(load_config(args.config), args.config))
+            return
+        if args.status:
+            print(asyncio.run(format_status_report(load_config(args.config))))
+            return
+        if args.events:
+            print(asyncio.run(format_events_report(load_config(args.config), limit=args.limit)))
+            return
+        if args.reset_baseline is not None:
+            print(asyncio.run(reset_device_baseline(load_config(args.config), args.reset_baseline)))
             return
         asyncio.run(run_daemon(args.config, heartbeat_file=args.heartbeat_file))
     except (FileNotFoundError, ValueError, ValidationError, RuntimeError) as exc:

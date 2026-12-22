@@ -130,6 +130,7 @@ class ActiveProber:
         probe_transport: ProbeTransport | None = None,
         sweep_transport: SweepTransport | None = None,
         clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] | None = None,
         max_concurrency: int = 8,
         sweep_batch_period_sec: float = 1.0,
     ) -> None:
@@ -140,6 +141,9 @@ class ActiveProber:
         self._probe_transport: ProbeTransport = probe_transport or self._default_probe_transport
         self._sweep_transport: SweepTransport = sweep_transport or self._default_sweep_transport
         self._clock = clock
+        self._monotonic: Callable[[], float] = monotonic_clock or (
+            time.monotonic if clock is time.time else clock
+        )
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._last_probed_at: dict[str, float] = {}
         self._sweep_batch_period_sec = sweep_batch_period_sec
@@ -158,7 +162,13 @@ class ActiveProber:
         )
 
     def _enqueue_probe_event(self, ip: str, mac: str) -> bool:
-        event = NetworkEvent(timestamp=self._clock(), mac=mac, ip=ip, source="probe")
+        event = NetworkEvent(
+            timestamp=self._clock(),
+            mac=mac,
+            ip=ip,
+            source="probe",
+            monotonic_ts=self._monotonic(),
+        )
         try:
             self._event_queue.put_nowait(event)
         except asyncio.QueueFull:
@@ -186,19 +196,19 @@ class ActiveProber:
             if stale_mac not in active_macs:
                 del self._last_probed_at[stale_mac]
 
-        now = self._clock()
+        mono_now = self._monotonic()
         interval = self._presence_config.probe_interval_sec
         due_targets = [
             target
             for target in targets
             if target.mac not in self._last_probed_at
-            or (now - self._last_probed_at[target.mac]) >= interval
+            or (mono_now - self._last_probed_at[target.mac]) >= interval
         ]
         if not due_targets:
             return 0
 
         for target in due_targets:
-            self._last_probed_at[target.mac] = now
+            self._last_probed_at[target.mac] = mono_now
 
         # El semáforo acota los sondeos bloqueantes simultáneos lanzados en el pool de hilos.
         async def _bounded_probe(target: GraceTarget) -> None:

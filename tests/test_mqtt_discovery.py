@@ -220,6 +220,31 @@ def test_ha_discovery_payloads_for_entities() -> None:
     assert metrics["value_template"] == "{{ value_json.online_total }}"
 
 
+def test_ha_discovery_isolates_multiple_instances_by_base_topic() -> None:
+    """Dos instancias con distinto `base_topic` no colisionan en tópicos ni en `unique_id`."""
+    main_envelopes = build_discovery_envelopes(
+        MqttConfig(base_topic="netpresence_lan"),
+        _sample_devices(),
+    )
+    iot_envelopes = build_discovery_envelopes(
+        MqttConfig(base_topic="home/netpresence_iot"),
+        _sample_devices(),
+    )
+
+    main_topics = {env.topic for env in main_envelopes}
+    iot_topics = {env.topic for env in iot_envelopes}
+    assert main_topics.isdisjoint(iot_topics)
+
+    main_ids = {json.loads(env.payload)["unique_id"] for env in main_envelopes}
+    iot_ids = {json.loads(env.payload)["unique_id"] for env in iot_envelopes}
+    assert main_ids.isdisjoint(iot_ids)
+    assert "homeassistant/binary_sensor/home_netpresence_iot_security_alert/config" in iot_topics
+    assert "home_netpresence_iot_online_devices" in iot_ids
+    iot_device = json.loads(iot_envelopes[0].payload)["device"]
+    assert iot_device["identifiers"] == ["home/netpresence_iot_sentinel"]
+    assert iot_device["name"] == "NetPresence Sentinel (home/netpresence_iot)"
+
+
 def test_build_presence_envelope_hysteresis_rules() -> None:
     """Valida mapeo de estados visibles y silencio en transiciones GRACE."""
     config = MqttConfig()
@@ -442,6 +467,38 @@ async def test_ha_birth_message_triggers_rediscovery() -> None:
     second_count = await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
     assert second_count > initial_count
+    online_publishes = [
+        item for item in client.published if item[0] == "netpresence/status" and item[1] == "online"
+    ]
+    assert len(online_publishes) == 2
+
+    stop_event.set()
+    await asyncio.wait_for(runner, timeout=1.0)
+
+
+async def test_retained_ha_birth_message_on_connect_does_not_duplicate_discovery() -> None:
+    """Un `homeassistant/status` retenido al suscribirse no debe duplicar el discovery inicial."""
+    created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
+
+    def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
+        client = FakeMqttClient(will)
+        created.put_nowait(client)
+        return client
+
+    bridge = MqttBridge(MqttConfig(), devices=_sample_devices(), client_factory=factory)
+    stop_event = asyncio.Event()
+    runner = asyncio.create_task(bridge.connect_and_run(stop_event))
+
+    client = await asyncio.wait_for(created.get(), timeout=1.0)
+    await asyncio.wait_for(client.online_published.get(), timeout=1.0)
+
+    # El broker entrega el último `online` retenido de HA al suscribirse (`retain=True`): debe
+    # ignorarse porque acabamos de publicar el discovery y estados al conectar.
+    client.push_message("homeassistant/status", b"online", retain=True)
+    # Luego HA se reinicia de verdad y llega en vivo (`retain=False`): ahora sí debe republicar.
+    client.push_message("homeassistant/status", b"online", retain=False)
+    await asyncio.wait_for(client.online_published.get(), timeout=1.0)
+
     online_publishes = [
         item for item in client.published if item[0] == "netpresence/status" and item[1] == "online"
     ]

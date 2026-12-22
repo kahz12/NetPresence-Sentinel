@@ -28,6 +28,7 @@ from netpresence.config import (
 )
 from netpresence.core.security import SecurityMonitor
 from netpresence.core.state_engine import StateEngine
+from netpresence.ingestor.prober import ActiveProber
 from netpresence.ingestor.sniffer import PacketSniffer, SnifferBackendProtocol
 from netpresence.main import run_daemon
 from netpresence.models import NetworkEvent, PresenceState, SecurityAlert, StateTransition
@@ -699,6 +700,9 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
     unit = configparser.ConfigParser(interpolation=None, strict=False)
     unit.read(root / "deploy" / "netpresence.service", encoding="utf-8")
     service = unit["Service"]
+    assert service["Type"] == "notify"
+    assert service["NotifyAccess"] == "main"
+    assert service["WatchdogSec"] == "60"
     assert service["User"] == "netpresence"
     assert service["Group"] == "netpresence"
     assert service["Restart"] == "always"
@@ -806,3 +810,91 @@ def test_gitignore_and_repository_sanitization_invariants() -> None:
         rel for rel in tracked if private_key_re.search((root / rel).read_text(encoding="utf-8"))
     ]
     assert offenders == []
+
+
+async def test_monotonic_clocks_survive_forward_and_backward_ntp_jumps() -> None:
+    """Los saltos NTP en el reloj de pared no corrompen GRACE, sondeos ni cooldowns."""
+    wall = 1_700_000_000.0
+    mono = 500.0
+    cam = "aa:bb:cc:dd:ee:20"
+    config = AppConfig(
+        devices=[DeviceConfig(mac=cam, slug="cam_living", name="Cámara", role="iot")],
+    )
+    queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
+    bridge = MqttBridge(MqttConfig(), devices=config.devices)
+    monitor = SecurityMonitor(
+        config,
+        mqtt_bridge=bridge,
+        clock=lambda: wall,
+        monotonic_clock=lambda: mono,
+    )
+    engine = StateEngine(
+        config,
+        queue,
+        mqtt_bridge=bridge,
+        security_monitor=monitor,
+        clock=lambda: wall,
+        monotonic_clock=lambda: mono,
+    )
+    probed: list[tuple[str, str]] = []
+
+    async def probe_transport(ip: str, mac: str) -> bool:
+        probed.append((ip, mac))
+        return False
+
+    prober = ActiveProber(
+        config.network,
+        config.presence,
+        queue,
+        targets_provider=engine.get_grace_targets,
+        probe_transport=probe_transport,
+        clock=lambda: wall,
+        monotonic_clock=lambda: mono,
+    )
+    await engine.initialize(now=wall, mono_now=mono)
+    await engine.process_event(
+        NetworkEvent(
+            timestamp=wall,
+            mac=cam,
+            ip="192.168.1.60",
+            source="arp",
+            monotonic_ts=mono,
+        )
+    )
+    # Dispara una alerta para validar `alert_hold_sec` (300 s) frente a saltos NTP.
+    await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=wall,
+            mac="02:aa:bb:cc:dd:99",
+            ip="192.168.1.99",
+            source="arp",
+            monotonic_ts=mono,
+        )
+    )
+    assert bridge.security_alert_active is True
+
+    # Salto NTP +3 horas en el reloj de pared, mientras el reloj monotónico solo avanza 10 s:
+    # ni la cámara sale de HOME ni la alerta caduca prematuramente.
+    wall += 3 * 3600.0
+    mono += 10.0
+    assert await engine.evaluate_timeouts(wall, mono_now=mono) == []
+    assert engine.get_device_state(cam) == PresenceState.HOME
+    assert await monitor.clear_expired_alert() is False
+
+    # Salto NTP -2 horas hacia atrás mientras el reloj monotónico completa los 60 s de inactividad:
+    # la cámara entra a GRACE puntualmente y el prober sondea al ritmo monotónico (cada 20 s).
+    wall -= 2 * 3600.0
+    mono += 50.0
+    entered = await engine.evaluate_timeouts(wall, mono_now=mono)
+    assert [tr.new_state for tr in entered] == [PresenceState.GRACE]
+    assert await prober.probe_due_targets() == 1
+
+    wall -= 3600.0
+    mono += 20.0
+    assert await prober.probe_due_targets() == 1
+    assert len(probed) == 2
+
+    # Al cumplirse exactamente los 90 s de gracia IoT en reloj monotónico, pasa a AWAY.
+    mono += 70.0
+    away = await engine.evaluate_timeouts(wall, mono_now=mono)
+    assert [tr.new_state for tr in away] == [PresenceState.AWAY]

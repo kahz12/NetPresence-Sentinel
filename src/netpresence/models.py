@@ -73,6 +73,7 @@ class NetworkEvent:
     hostname: str | None = None
     is_gratuitous_arp: bool = False
     frame_mac: str | None = None
+    monotonic_ts: float | None = None
 
     def __post_init__(self) -> None:
         # En dataclasses congeladas (`frozen=True`), `object.__setattr__` permite canonicalizar
@@ -89,6 +90,10 @@ class NetworkEvent:
         mano y en algunos repetidores Wi-Fi que reescriben solo la cabecera Ethernet.
         """
         return self.source == "arp" and self.frame_mac is not None and self.frame_mac != self.mac
+
+    def is_forged_arp(self, arp_proxy_macs: frozenset[str] = frozenset()) -> bool:
+        """Indica si el ARP tiene MAC incoherente y su emisor L2 no es un proxy autorizado."""
+        return self.arp_mac_mismatch and self.frame_mac not in arp_proxy_macs
 
 
 @dataclass(frozen=True, slots=True)

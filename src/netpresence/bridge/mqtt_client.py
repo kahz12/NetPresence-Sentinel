@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
@@ -91,11 +92,25 @@ class MqttEnvelope:
     retain: bool = True
 
 
+_DISCOVERY_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _entity_prefix(config: MqttConfig) -> str:
+    """Prefijo de `unique_id` y discovery derivado de `base_topic` para aislar instancias."""
+    cleaned = _DISCOVERY_SAFE_RE.sub("_", config.base_topic).strip("_")
+    return cleaned or "netpresence"
+
+
 def build_device_info(config: MqttConfig) -> dict[str, Any]:
     """Construye la metadata del dispositivo virtual NetPresence Sentinel en Home Assistant."""
+    device_name = (
+        "NetPresence Sentinel"
+        if config.base_topic == "netpresence"
+        else f"NetPresence Sentinel ({config.base_topic})"
+    )
     return {
         "identifiers": [f"{config.base_topic}_sentinel"],
-        "name": "NetPresence Sentinel",
+        "name": device_name,
         "manufacturer": "kahz12",
         "model": "NetPresence Sentinel Daemon",
         "sw_version": __version__,
@@ -117,6 +132,7 @@ def build_discovery_envelopes(
 ) -> list[MqttEnvelope]:
     """Genera todos los payloads de Home Assistant MQTT Auto-Discovery."""
     base = config.base_topic
+    prefix = _entity_prefix(config)
     disc = config.discovery_prefix
     device_info = build_device_info(config)
     availability = [build_availability_info(config)]
@@ -130,7 +146,7 @@ def build_discovery_envelopes(
             state_topic = f"{base}/{PRESENCE_SUBTOPIC_TEMPLATE.format(slug=device.slug)}"
             payload: dict[str, Any] = {
                 "name": device.name,
-                "unique_id": f"netpresence_tracker_{device.slug}",
+                "unique_id": f"{prefix}_tracker_{device.slug}",
                 "state_topic": state_topic,
                 "payload_home": "home",
                 "payload_not_home": "not_home",
@@ -138,12 +154,12 @@ def build_discovery_envelopes(
                 "availability": availability,
                 "device": device_info,
             }
-            topic = f"{disc}/device_tracker/netpresence_{device.slug}/config"
+            topic = f"{disc}/device_tracker/{prefix}_{device.slug}/config"
         else:
             state_topic = f"{base}/{IOT_STATE_SUBTOPIC_TEMPLATE.format(slug=device.slug)}"
             payload = {
                 "name": device.name,
-                "unique_id": f"netpresence_iot_{device.slug}",
+                "unique_id": f"{prefix}_iot_{device.slug}",
                 "device_class": "connectivity",
                 "state_topic": state_topic,
                 "payload_on": "online",
@@ -151,13 +167,13 @@ def build_discovery_envelopes(
                 "availability": availability,
                 "device": device_info,
             }
-            topic = f"{disc}/binary_sensor/netpresence_{device.slug}/config"
+            topic = f"{disc}/binary_sensor/{prefix}_{device.slug}/config"
 
         envelopes.append(MqttEnvelope(topic=topic, payload=json.dumps(payload)))
 
     security_payload: dict[str, Any] = {
         "name": "Security Alert",
-        "unique_id": "netpresence_security_alert",
+        "unique_id": f"{prefix}_security_alert",
         "device_class": "problem",
         "state_topic": f"{base}/{SECURITY_ALERT_STATE_SUBTOPIC}",
         "payload_on": "ON",
@@ -168,7 +184,7 @@ def build_discovery_envelopes(
     }
     envelopes.append(
         MqttEnvelope(
-            topic=f"{disc}/binary_sensor/netpresence_security_alert/config",
+            topic=f"{disc}/binary_sensor/{prefix}_security_alert/config",
             payload=json.dumps(security_payload),
         )
     )
@@ -176,7 +192,7 @@ def build_discovery_envelopes(
     metrics_topic = f"{base}/{METRICS_SUMMARY_SUBTOPIC}"
     metrics_payload: dict[str, Any] = {
         "name": "Online Devices",
-        "unique_id": "netpresence_online_devices",
+        "unique_id": f"{prefix}_online_devices",
         "state_class": "measurement",
         "state_topic": metrics_topic,
         "value_template": "{{ value_json.online_total }}",
@@ -187,7 +203,7 @@ def build_discovery_envelopes(
     }
     envelopes.append(
         MqttEnvelope(
-            topic=f"{disc}/sensor/netpresence_online_devices/config",
+            topic=f"{disc}/sensor/{prefix}_online_devices/config",
             payload=json.dumps(metrics_payload),
         )
     )
@@ -601,7 +617,14 @@ class MqttBridge:
         async for message in client.messages:
             topic = str(message.topic)
             if topic == self.ha_status_topic:
-                if _decode_payload(message.payload).lower() == "online":
+                # Home Assistant publica `homeassistant/status` con retain=True; al suscribirnos
+                # el broker reenvía ese mensaje con la marca retain activa justo después de haber
+                # ejecutado `_announce_online_and_discovery` en `connect_and_run`. Solo republicamos
+                # ante publicaciones en vivo (`retain=False`), cuando HA realmente se reinicia.
+                if (
+                    not bool(message.retain)
+                    and _decode_payload(message.payload).lower() == "online"
+                ):
                     logger.info("Birth message de Home Assistant recibido; re-publicando discovery")
                     await self._announce_online_and_discovery(client)
                 continue

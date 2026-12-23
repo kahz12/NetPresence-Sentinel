@@ -1,37 +1,37 @@
-# NetPresence Sentinel - Plantilla de configuración (sin credenciales).
-# Copiar como config.yaml, ajustar los parámetros de la red local y validar antes de arrancar con:
+# NetPresence Sentinel - Configuration template (no credentials).
+# Copy to `config.yaml`, adjust local network settings, and validate before starting with:
 # `netpresence --config config.yaml --check-config`.
 
 network:
   interface: "eth0"
   subnet: "192.168.1.0/24"
   gateway_ip: "192.168.1.1"
-  # Opcional: fija la MAC legítima del router para proteger `gateway_ip` frente a ARP spoofing
-  # (IP_SPOOF) y contabilizarlo como `infra` en las métricas en lugar de tratarlo como desconocido.
+  # Optional: pin the router's legitimate MAC to protect `gateway_ip` against ARP spoofing
+  # (`IP_SPOOF`) and count it under `infra` in metrics instead of treating it as unknown.
   gateway_mac: "aa:bb:cc:dd:ee:01"
-  # Filtro BPF aplicado en kernel para capturar únicamente tráfico de descubrimiento L2/L3.
+  # Kernel-level BPF filter restricting passive capture to L2/L3 discovery traffic.
   bpf_filter: "arp or (udp and (port 67 or port 68 or port 5353))"
 
 presence:
-  # Ciclo de histéresis de presencia: tras `inactivity_threshold_sec` sin tráfico, un dispositivo
-  # pasa en silencio de HOME a GRACE (Home Assistant sigue viéndolo presente). Durante GRACE el
-  # prober envía nudges unicast (UDP/5353 y ARP) cada `probe_interval_sec`; si agota la ventana de
-  # gracia sin responder, pasa a AWAY y se publica la ausencia.
+  # Presence hysteresis cycle: after `inactivity_threshold_sec` without traffic, a host moves
+  # silently from HOME to GRACE (Home Assistant continues to show it online). During GRACE the
+  # prober sends unicast nudges (UDP/5353 and ARP) every `probe_interval_sec`; if the grace window
+  # expires with no reply, the device transitions to AWAY and absence is published.
   inactivity_threshold_sec: 60
   probe_interval_sec: 20
   default_grace_period_sec: 240
   iot_grace_period_sec: 90
-  # Barrido ARP suave sobre `network.subnet` para descubrir hosts silenciosos sin inundar la LAN.
+  # Rate-limited ARP sweep across `network.subnet` to discover silent hosts without flooding the LAN.
   sweep_enabled: true
   sweep_interval_sec: 600
-  sweep_rate_pps: 10  # Límite máximo de solicitudes ARP por segundo durante cada barrido
+  sweep_rate_pps: 10  # Maximum ARP requests per second during each subnet sweep
 
 storage:
   db_path: "data/netpresence.db"
-  retention_days: 30  # Días de historial en `events_log`
-  # Días sin actividad tras los que se olvida una MAC desconocida (`untrusted`). Evita que las MACs
-  # aleatorias de visitas y vecinos se acumulen; si una reaparece después, vuelve a emitir
-  # NEW_DEVICE. Los dispositivos de `devices` y el gateway (`gateway_mac`) nunca caducan.
+  retention_days: 30  # Days of event history retained in `events_log`
+  # Days of inactivity after which an unknown (`untrusted`) MAC is forgotten. Prevents randomized
+  # MACs from guests and neighbors from growing without bound; if a forgotten MAC returns later, it
+  # emits `NEW_DEVICE` again. Entries in `devices` and `gateway_mac` never expire.
   untrusted_retention_days: 7
 
 mqtt:
@@ -39,9 +39,9 @@ mqtt:
   port: 1883
   username: "mqtt_user"
   password: "CHANGE_ME"
-  # Si el broker corre en otra máquina de la LAN, activa TLS (puerto habitual 8883 con listener TLS
-  # en Mosquitto) para cifrar credenciales y estados de presencia. Con una CA propia (openssl o
-  # step-ca), indica su certificado PEM en `ca_cert`; si se omite, se usan las CA del sistema.
+  # When the broker runs on another LAN host, enable TLS (typically port 8883 with a TLS listener
+  # in Mosquitto) to encrypt credentials and presence states. For a private CA (`openssl` or
+  # `step-ca`), point `ca_cert` to its PEM certificate; omit it to use system CAs.
   tls_enabled: false
   # ca_cert: "/etc/mosquitto/ca.crt"
   tls_insecure: false
@@ -51,31 +51,30 @@ mqtt:
 telegram:
   enabled: false
   bot_token: ""
-  # Acepta texto o entero; los grupos utilizan identificadores negativos (p. ej. -1001234567890).
+  # Accepts string or integer; group chats use negative IDs (for example `-1001234567890`).
   chat_id: ""
-  # Las alertas CRITICAL se notifican siempre. Esta lista añade tipos adicionales sea cual sea su
-  # severidad: NEW_DEVICE, IP_SPOOF, ARP_MAC_MISMATCH, IOT_OFFLINE, PORT_DRIFT, ARP_STORM o
-  # DNS_ANOMALY. En el primer arranque cada MAC ausente de `devices` genera un NEW_DEVICE
-  # (despachados a 1 mensaje/s por límite de API).
+  # CRITICAL alerts are always delivered. This list adds extra event types regardless of severity:
+  # NEW_DEVICE, IP_SPOOF, ARP_MAC_MISMATCH, IOT_OFFLINE, PORT_DRIFT, ARP_STORM, or DNS_ANOMALY.
+  # On first boot every MAC absent from `devices` emits `NEW_DEVICE` (paced at 1 msg/s per chat).
   notify_event_types: ["NEW_DEVICE"]
 
 security:
   detect_unknown_macs: true
   port_drift_enabled: true
   port_drift_interval_hours: 24
-  # Emite IOT_OFFLINE (WARNING) cuando un dispositivo con rol `iot` agota su gracia y pasa a AWAY.
+  # Emit `IOT_OFFLINE` (WARNING) when a device with role `iot` exhausts grace and moves to AWAY.
   iot_offline_alerts: true
-  # Tiempo mínimo que el sensor de problema permanece en ON en Home Assistant tras la última alerta.
+  # Minimum seconds the Home Assistant problem sensor remains ON after the latest alert.
   alert_hold_sec: 300
   monitored_iot_ports: [22, 23, 80, 443, 554, 6668, 8080]
-  # MACs autorizadas a hablar en nombre de otros equipos (repetidores Wi-Fi que reescriben tramas,
-  # proxy ARP o equipos con cable y Wi-Fi a la vez): no generan ARP_MAC_MISMATCH ni IP_SPOOF. Una
-  # MAC de esta lista puede reclamar cualquier IP sin alerta, así que incluye solo equipos propios.
+  # MACs authorized to speak on behalf of other hosts (Wi-Fi repeaters that rewrite L2 headers,
+  # proxy ARP devices, or dual-homed hosts on Ethernet + Wi-Fi): exempt from `ARP_MAC_MISMATCH`
+  # and `IP_SPOOF`. Any MAC listed here can claim any IP without alerting, so include only your own.
   arp_proxy_macs: []
 
 dns:
   enabled: false
-  # Proveedores soportados: `adguard`, `pihole` (API v6 con sesión) o `pihole_v5` (API clásica).
+  # Supported providers: `adguard`, `pihole` (v6 session API), or `pihole_v5` (legacy API).
   provider: "adguard"
   base_url: "http://192.168.1.2:3000"
   username: "admin"
@@ -87,19 +86,19 @@ dns:
 devices:
   - mac: "aa:bb:cc:dd:ee:10"
     slug: "phone_primary"
-    name: "Teléfono Principal"
+    name: "Primary Phone"
     role: "person"
     grace_period_sec: 300
 
   - mac: "aa:bb:cc:dd:ee:20"
     slug: "cam_living_room"
-    name: "Cámara Sala"
+    name: "Living Room Camera"
     role: "iot"
 
   - mac: "aa:bb:cc:dd:ee:30"
     slug: "home_server"
-    name: "Servidor Local"
+    name: "Home Server"
     role: "infra"
-    # Opcional: IP fija (reservada en el router). Si otra MAC la reclama por ARP se emite IP_SPOOF
-    # CRITICAL. Recomendable para el broker MQTT, Home Assistant y el servidor DNS.
+    # Optional: router-reserved static IP. Any other MAC claiming it over ARP emits a CRITICAL
+    # `IP_SPOOF` alert. Recommended for the MQTT broker, Home Assistant, and DNS server.
     static_ip: "192.168.1.10"

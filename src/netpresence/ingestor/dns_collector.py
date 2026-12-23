@@ -1,10 +1,11 @@
-"""Conector asíncrono opcional de logs DNS para AdGuard Home y Pi-hole (v6 / v5)."""
+"""Optional asynchronous DNS query log collector for AdGuard Home and Pi-hole (v6 / v5)."""
 
 import asyncio
 import ipaddress
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
@@ -20,15 +21,15 @@ logger = logging.getLogger(__name__)
 QueryConsumer = Callable[[Sequence[DnsQueryEntry]], Awaitable[Any]]
 CursorPersister = Callable[[float], Awaitable[None]]
 
-# Códigos de estado de FTLDNS en Pi-hole v5 que corresponden a consultas permitidas: 2 (reenviada a
-# upstream), 3 (respondida desde caché), 12 (reintentada), 13 (reintento ignorado, habitual durante
-# la validación DNSSEC), 14 (ya reenviada) y 17 (respondida desde caché caducada). Cualquier otro
-# código se trata como bloqueo: listas, expresiones regulares, cadenas CNAME o dominios especiales.
+# Pi-hole v5 FTLDNS status codes representing allowed queries: 2 (forwarded upstream), 3 (replied
+# from cache), 12 (retried), 13 (retried but ignored, common during DNSSEC validation), 14 (already
+# forwarded), and 17 (replied from stale cache). All other status codes denote blocks via gravity
+# lists, regex rules, CNAME inspection, or special-domain policies.
 _PIHOLE_V5_ALLOWED_STATUSES = frozenset({2, 3, 12, 13, 14, 17})
 
 
 def normalize_domain(raw: object) -> str | None:
-    """Normaliza un nombre de dominio DNS en minúsculas sin punto final."""
+    """Normalize a DNS domain name to lowercase without a trailing root dot."""
     if raw is None:
         return None
     cleaned = str(raw).strip().rstrip(".").lower()
@@ -68,7 +69,7 @@ def _parse_iso_or_epoch(raw: object) -> float | None:
 
 
 def parse_adguard_querylog(payload: dict[str, Any]) -> list[DnsQueryEntry]:
-    """Parsea la respuesta JSON de `/control/querylog` de AdGuard Home."""
+    """Parse the JSON response body returned by AdGuard Home's `/control/querylog`."""
     raw_items = payload.get("data")
     if not isinstance(raw_items, list):
         return []
@@ -77,8 +78,8 @@ def parse_adguard_querylog(payload: dict[str, Any]) -> list[DnsQueryEntry]:
     for item in raw_items:
         if not isinstance(item, dict):
             continue
-        # AdGuard Home evolucionó de claves compactas (`T`, `IP`, `QH`, `QT`) a un objeto
-        # estructurado (`time`, `client`, `question`); se aceptan ambos formatos.
+        # AdGuard Home evolved from compact keys (`T`, `IP`, `QH`, `QT`) to structured objects
+        # (`time`, `client`, `question`); support both response schemas seamlessly.
         ts = _parse_iso_or_epoch(item.get("time") or item.get("T"))
         client_ip = _clean_client_ip(item.get("client") or item.get("IP"))
         question = item.get("question")
@@ -107,7 +108,7 @@ def parse_adguard_querylog(payload: dict[str, Any]) -> list[DnsQueryEntry]:
 
 
 def parse_pihole_v6_queries(payload: dict[str, Any]) -> list[DnsQueryEntry]:
-    """Parsea la respuesta JSON de `/api/queries` de Pi-hole v6."""
+    """Parse the JSON response body returned by Pi-hole v6's `/api/queries`."""
     raw_items = payload.get("queries")
     if not isinstance(raw_items, list):
         return []
@@ -119,7 +120,7 @@ def parse_pihole_v6_queries(payload: dict[str, Any]) -> list[DnsQueryEntry]:
         ts = _parse_iso_or_epoch(item.get("time"))
         domain = normalize_domain(item.get("domain"))
         raw_client = item.get("client")
-        # Según la versión de FTL, `client` puede venir como objeto `{"ip": ...}` o cadena directa.
+        # Depending on FTL version, `client` is serialized either as `{"ip": ...}` or a raw string.
         client_ip = (
             _clean_client_ip(raw_client.get("ip"))
             if isinstance(raw_client, dict)
@@ -144,7 +145,7 @@ def parse_pihole_v6_queries(payload: dict[str, Any]) -> list[DnsQueryEntry]:
 
 
 def parse_pihole_v5_queries(payload: dict[str, Any]) -> list[DnsQueryEntry]:
-    """Parsea la respuesta JSON de `/admin/api.php?getAllQueries=...` de Pi-hole v5."""
+    """Parse the tabular JSON response returned by Pi-hole v5's `/admin/api.php?getAllQueries`."""
     raw_items = payload.get("data")
     if not isinstance(raw_items, list):
         return []
@@ -179,7 +180,7 @@ def parse_pihole_v5_queries(payload: dict[str, Any]) -> list[DnsQueryEntry]:
 
 
 class DnsLogCollector:
-    """Recolector periódico asíncrono de logs DNS con deduplicación por cursor temporal."""
+    """Periodic asynchronous DNS log poller with cursor-based overlap deduplication."""
 
     def __init__(
         self,
@@ -192,11 +193,15 @@ class DnsLogCollector:
         initial_seen_at_cursor: Iterable[tuple[str, str, str]] = (),
         on_cursor_advanced: CursorPersister | None = None,
         clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._on_queries = on_queries
         self._on_cursor_advanced = on_cursor_advanced
         self._clock = clock
+        self._monotonic: Callable[[], float] = monotonic_clock or (
+            time.monotonic if clock is time.time else clock
+        )
         auth = (
             httpx.BasicAuth(config.username, config.password or "")
             if config.provider == "adguard" and config.username
@@ -209,9 +214,8 @@ class DnsLogCollector:
         )
         self._closed = False
         self._pihole_sid: str | None = None
-        # Por defecto arranca mirando solo la última ventana `poll_interval_sec` para evitar
-        # reproducir consultas históricas antiguas (con asignaciones DHCP ya obsoletas) en cada
-        # arranque en frío.
+        # On a cold start look back only one `poll_interval_sec` window so historical DNS entries
+        # belonging to expired DHCP leases are never replayed against newly connected devices.
         default_cursor = max(0.0, clock() - config.poll_interval_sec)
         self._last_cursor_ts: float = (
             default_cursor if initial_cursor_ts is None else max(0.0, initial_cursor_ts)
@@ -219,13 +223,8 @@ class DnsLogCollector:
         self._seen_at_cursor: set[tuple[str, str, str]] = set(initial_seen_at_cursor)
 
     @property
-    def last_cursor_ts(self) -> float:
-        """Marca temporal más reciente procesada por el colector DNS."""
-        return self._last_cursor_ts
-
-    @property
     def seen_at_cursor(self) -> frozenset[tuple[str, str, str]]:
-        """Firmas `(client_ip, domain, query_type)` ya procesadas en `last_cursor_ts`."""
+        """Signatures `(client_ip, domain, query_type)` already seen at the current cursor."""
         return frozenset(self._seen_at_cursor)
 
     async def __aenter__(self) -> Self:
@@ -261,14 +260,14 @@ class DnsLogCollector:
         body = response.json()
         session = body.get("session") if isinstance(body, dict) else None
         if not isinstance(session, dict) or not session.get("valid") or not session.get("sid"):
-            raise ValueError("Autenticación rechazada por Pi-hole v6 API")
+            raise ValueError("Authentication rejected by Pi-hole v6 API")
         sid = str(session["sid"])
         self._pihole_sid = sid
         return sid
 
     async def _fetch_pihole_v6(self) -> list[DnsQueryEntry]:
-        # Pi-hole v6 usa sesiones temporales vía `X-FTL-SID`: si caduca entre sondeos (HTTP 401),
-        # se invalida el SID en caché y se reautentica una vez dentro del mismo ciclo.
+        # Pi-hole v6 issues expiring session IDs via `X-FTL-SID`; on HTTP 401 invalidate the
+        # cached SID and re-authenticate once within the same poll cycle.
         for attempt in range(2):
             headers: dict[str, str] = {}
             if self._config.password:
@@ -306,11 +305,11 @@ class DnsLogCollector:
         return parse_pihole_v5_queries(body)
 
     def _filter_new_entries(self, entries: Sequence[DnsQueryEntry]) -> list[DnsQueryEntry]:
-        """Deduplica ventanas solapadas de consultas mediante cursor temporal y firma de empate.
+        """Deduplicate overlapping poll windows using a timestamp cursor and boundary tie-breaker.
 
-        Las APIs DNS devuelven las últimas N consultas y varias peticiones distintas pueden caer en
-        el mismo segundo. Guardar `_seen_at_cursor` solo para `_last_cursor_ts` evita tanto omitir
-        consultas simultáneas como reprocesar entradas previas, acotando la memoria a un instante.
+        DNS APIs return the latest N queries and multiple queries frequently share the same
+        timestamp. Retaining `_seen_at_cursor` strictly for `_last_cursor_ts` avoids both dropping
+        same-second queries and replaying older entries while bounding memory to a single instant.
         """
         ordered = sorted(entries, key=lambda item: item.timestamp)
         fresh: list[DnsQueryEntry] = []
@@ -332,7 +331,7 @@ class DnsLogCollector:
         return fresh
 
     async def poll_once(self) -> list[DnsQueryEntry]:
-        """Consulta nuevas entradas del resolver DNS configurado y notifica a `on_queries`."""
+        """Fetch unseen DNS entries from the configured resolver and forward to `on_queries`."""
         try:
             if self._config.provider == "adguard":
                 fetched = await self._fetch_adguard()
@@ -341,16 +340,20 @@ class DnsLogCollector:
             else:
                 fetched = await self._fetch_pihole_v5()
         except (httpx.HTTPError, OSError, ValueError, KeyError) as exc:
-            # Pi-hole v5 envía la contraseña en la query (`auth=`): nunca registrar la URL.
+            # Pi-hole v5 transmits the API token in the `auth=` query param; never log the URL.
             logger.warning(
-                "Error consultando logs DNS (%s en %s): %s",
+                "Failed to query DNS logs (%s at %s): %s",
                 self._config.provider,
                 self._config.base_url,
                 describe_http_error(exc, (self._config.password,)),
             )
             return []
 
-        new_entries = self._filter_new_entries(fetched)
+        raw_new = self._filter_new_entries(fetched)
+        # Stamp each batch with the local monotonic clock so downstream alert cooldowns and state
+        # pruning stay on a single monotonic timebase independent of resolver clock skew or NTP.
+        poll_mono = self._monotonic()
+        new_entries = [replace(entry, monotonic_ts=poll_mono) for entry in raw_new]
         if new_entries and self._on_queries is not None:
             await self._on_queries(new_entries)
         if new_entries and self._on_cursor_advanced is not None:
@@ -358,14 +361,14 @@ class DnsLogCollector:
         return new_entries
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Ejecuta el sondeo periódico de logs DNS hasta recibir señal de parada."""
+        """Poll DNS logs periodically until `stop_event` is set."""
         if not self._config.enabled:
-            logger.debug("Correlación DNS deshabilitada por configuración")
+            logger.debug("DNS correlation disabled by configuration")
             await stop_event.wait()
             return
 
         logger.info(
-            "DnsLogCollector iniciado (provider=%s, url=%s, interval=%ds)",
+            "DnsLogCollector started (provider=%s, url=%s, interval=%ds)",
             self._config.provider,
             self._config.base_url,
             self._config.poll_interval_sec,
@@ -379,7 +382,7 @@ class DnsLogCollector:
             return
 
     async def close(self) -> None:
-        """Cierra el cliente HTTP asíncrono subyacente."""
+        """Close the underlying asynchronous HTTP client."""
         if not self._closed:
             await self._client.aclose()
             self._closed = True

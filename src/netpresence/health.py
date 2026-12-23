@@ -1,13 +1,14 @@
-"""Heartbeat de salud para el `HEALTHCHECK` de Docker y watchdog `sd_notify` de systemd.
+"""Health heartbeat for Docker `HEALTHCHECK` and systemd `sd_notify` watchdog integration.
 
-El demonio actualiza un archivo de heartbeat (p. ej. `/tmp/netpresence.heartbeat`) y, si detecta
-`NOTIFY_SOCKET`, envía pulsos `WATCHDOG=1` a systemd cada `interval_sec` mientras el bucle asyncio
-responde y la captura BPF permanece activa. `python -m netpresence.health <archivo>` termina con
-código 1 si el archivo falta o supera `--max-age`.
+While the asyncio event loop is responsive and BPF capture stays active, the daemon touches a
+heartbeat file (for example `/tmp/netpresence.heartbeat`) and, when `NOTIFY_SOCKET` is present,
+sends `WATCHDOG=1` datagrams to systemd every `interval_sec`. Running
+`python -m netpresence.health <file>` exits with status 1 if the file is missing or older than
+`--max-age`.
 
-Este módulo usa exclusivamente la biblioteca estándar: Docker lanza `python -m netpresence.health`
-en un subproceso nuevo cada 30 s, de modo que evitar importaciones pesadas (como Scapy o Pydantic)
-mantiene despreciable el consumo de CPU y tiempo de arranque de cada comprobación.
+This module intentionally relies only on the Python standard library: Docker spawns
+`python -m netpresence.health` in a fresh subprocess every 30 s, so avoiding heavy imports such as
+Scapy or Pydantic keeps probe startup latency and CPU overhead negligible.
 """
 
 import argparse
@@ -25,15 +26,16 @@ DEFAULT_MAX_AGE_SEC = 60.0
 
 
 def has_systemd_notify() -> bool:
-    """Indica si el proceso arrancó bajo systemd con `NOTIFY_SOCKET` disponible."""
+    """Return whether the process was launched by systemd with `NOTIFY_SOCKET` set."""
     return bool(os.environ.get("NOTIFY_SOCKET"))
 
 
 def sd_notify(message: str, *, socket_path: str | None = None) -> bool:
-    """Envía una notificación `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`) a systemd.
+    """Send an `sd_notify` datagram (`READY=1`, `WATCHDOG=1`, `STOPPING=1`) to systemd.
 
-    Implementación directa sobre socket Unix datagrama sin dependencias externas para preservar la
-    naturaleza stdlib-only de este módulo.
+    Implemented directly over an `AF_UNIX` datagram socket so this module remains dependency-free.
+    Abstract-namespace sockets prefixed with `@` are translated to a leading NUL byte as required
+    by Linux.
     """
     raw_path = os.environ.get("NOTIFY_SOCKET") if socket_path is None else socket_path
     if not raw_path:
@@ -48,7 +50,7 @@ def sd_notify(message: str, *, socket_path: str | None = None) -> bool:
 
 
 def write_heartbeat(path: Path) -> bool:
-    """Crea o actualiza el archivo de heartbeat; retorna `False` si no se pudo escribir."""
+    """Create or refresh the heartbeat file; return `False` if the write fails."""
     try:
         path.touch()
     except OSError:
@@ -57,7 +59,7 @@ def write_heartbeat(path: Path) -> bool:
 
 
 def remove_heartbeat(path: Path) -> None:
-    """Elimina el heartbeat para que un demonio detenido nunca parezca sano."""
+    """Remove the heartbeat file so a stopped daemon is never reported as healthy."""
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 
@@ -70,12 +72,12 @@ async def run_heartbeat(
     interval_sec: float = DEFAULT_HEARTBEAT_INTERVAL_SEC,
     notify_systemd: bool = False,
 ) -> None:
-    """Actualiza el heartbeat y/o watchdog systemd mientras `is_healthy()` sea cierto."""
+    """Refresh the heartbeat file and/or systemd watchdog while `is_healthy()` holds."""
     try:
         while not stop_event.is_set():
-            # Si `is_healthy()` es falso se omite la actualización en lugar de borrar el archivo al
-            # instante: concede margen a `PacketSniffer.supervise` para recuperar cortes breves de
-            # interfaz antes de superar `--max-age`, mientras que el apagado sí lo elimina abajo.
+            # When `is_healthy()` is false we skip refreshing instead of unlinking immediately:
+            # this gives `PacketSniffer.supervise` headroom to recover from transient interface
+            # drops before `--max-age` expires, while clean shutdown removes the file in `finally`.
             if is_healthy():
                 if path is not None:
                     write_heartbeat(path)
@@ -93,7 +95,7 @@ async def run_heartbeat(
 
 
 def heartbeat_age(path: Path, now: float | None = None) -> float | None:
-    """Segundos desde la última actualización del heartbeat, o `None` si no existe."""
+    """Return seconds elapsed since the heartbeat file was last touched, or `None` if absent."""
     try:
         modified_at = path.stat().st_mtime
     except OSError:
@@ -102,31 +104,31 @@ def heartbeat_age(path: Path, now: float | None = None) -> float | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Chequeo de salud: 0 si el heartbeat es reciente, 1 si falta o está vencido."""
+    """Health check CLI: return 0 when the heartbeat is fresh, 1 when missing or stale."""
     parser = argparse.ArgumentParser(
         prog="python -m netpresence.health",
-        description="Verifica que el heartbeat del demonio NetPresence Sentinel sea reciente.",
+        description="Verify that the NetPresence Sentinel daemon heartbeat is fresh.",
     )
-    parser.add_argument("heartbeat_file", type=Path, help="Archivo de heartbeat del demonio.")
+    parser.add_argument("heartbeat_file", type=Path, help="Path to the daemon heartbeat file.")
     parser.add_argument(
         "--max-age",
         type=float,
         default=DEFAULT_MAX_AGE_SEC,
-        help=f"Antigüedad máxima aceptada en segundos (por defecto: {DEFAULT_MAX_AGE_SEC:.0f}).",
+        help=f"Maximum accepted heartbeat age in seconds (default: {DEFAULT_MAX_AGE_SEC:.0f}).",
     )
     args = parser.parse_args(argv)
 
     age = heartbeat_age(args.heartbeat_file)
     if age is None:
-        print(f"UNHEALTHY: no existe el heartbeat {args.heartbeat_file}", file=sys.stderr)
+        print(f"UNHEALTHY: heartbeat file does not exist: {args.heartbeat_file}", file=sys.stderr)
         return 1
     if age > args.max_age:
         print(
-            f"UNHEALTHY: último heartbeat hace {age:.0f}s (máximo {args.max_age:.0f}s)",
+            f"UNHEALTHY: last heartbeat was {age:.0f}s ago (max {args.max_age:.0f}s)",
             file=sys.stderr,
         )
         return 1
-    print(f"OK: último heartbeat hace {age:.0f}s")
+    print(f"OK: last heartbeat was {age:.0f}s ago")
     return 0
 
 

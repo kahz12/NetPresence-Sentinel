@@ -1,4 +1,4 @@
-"""Reglas defensivas Capa 2/3: MACs desconocidas, suplantación de IP, ARP anómalo y port drift."""
+"""Layer 2/3 defensive security rules: unknown MACs, IP spoofing, ARP anomalies, and port drift."""
 
 import asyncio
 import contextlib
@@ -28,7 +28,6 @@ from netpresence.storage.repository import DeviceRepository
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_IOT_PORTS: tuple[int, ...] = (22, 23, 80, 443, 554, 6668, 8080)
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 PortScanner = Callable[[str, Sequence[int]], Awaitable[set[int]]]
@@ -38,7 +37,7 @@ HostBindingProvider = Callable[[], tuple[str, str] | None]
 
 @dataclass(slots=True)
 class _IpOwner:
-    """MAC que usa una IP: declarada en config.yaml (`static`) o aprendida del tráfico ARP."""
+    """MAC currently associated with an IPv4 address: declared in config (`static`) or learned."""
 
     mac: str
     last_seen: float = 0.0
@@ -54,14 +53,15 @@ def _shannon_entropy(text: str) -> float:
 
 
 def _is_tunnel_or_dga_label(label: str) -> bool:
-    """Detecta etiquetas DNS características de túneles de exfiltración o dominios DGA.
+    """Detect DNS labels characteristic of data-exfiltration tunnels or DGA domains.
 
-    Heurística calibrada para minimizar falsos positivos en nombres legítimos de nube y CDN:
-    - Más de 50 octetos se acerca al límite RFC 1035 (63 octetos) típico de payloads codificados.
-    - Exigir longitud >= 24, ausencia de guiones y al menos 20 % de dígitos descarta nombres
-      descriptivos largos, instancias `ec2-...` con guiones y prefijos breves de CloudFront.
-    - En cadenas hexadecimales (alfabeto de 16 símbolos, máximo teórico 4.0 bits/carácter) basta
-      una entropía de Shannon >= 3.5; para etiquetas alfanuméricas generales se exige >= 4.0.
+    Thresholds are tuned to keep false positives low on legitimate cloud and CDN hostnames:
+    - Labels longer than 50 octets approach the 63-octet RFC 1035 ceiling typical of encoded
+      tunneling payloads.
+    - Requiring length >= 24, no hyphens, and at least 20% digits excludes descriptive hostnames,
+      hyphenated cloud instances (such as `ec2-...`), and short CloudFront prefixes.
+    - Hex-only strings draw from a 16-symbol alphabet (4.0 bits/char theoretical max), so a
+      Shannon entropy threshold of >= 3.5 applies; general alphanumeric labels require >= 4.0.
     """
     if len(label) > 50:
         return True
@@ -76,7 +76,7 @@ def _is_tunnel_or_dga_label(label: str) -> bool:
 
 
 def classify_suspicious_domain(domain: str, suspicious_suffixes: Sequence[str]) -> str | None:
-    """Clasifica un dominio DNS como sospechoso (sufijo, longitud o entropía DGA/túnel)."""
+    """Classify a DNS domain as suspicious by suffix, tunneling length, or DGA/tunnel entropy."""
     normalized = domain.strip().rstrip(".").lower()
     if not normalized:
         return None
@@ -89,7 +89,7 @@ def classify_suspicious_domain(domain: str, suspicious_suffixes: Sequence[str]) 
         if normalized == bare or normalized.endswith(suffix):
             return "suspicious_suffix"
 
-    # Se excluye el TLD (`labels[-1]`) al evaluar entropía para inspeccionar solo subdominios.
+    # Exclude the TLD (`labels[-1]`) so entropy checks inspect only subdomains and registered names.
     for label in labels[:-1]:
         if _is_tunnel_or_dga_label(label):
             return "high_entropy_subdomain"
@@ -106,7 +106,7 @@ def _is_ignored_domain(domain: str, ignored_suffixes: Sequence[str]) -> bool:
 
 
 async def _check_tcp_port(ip: str, port: int, *, connect_timeout_sec: float) -> bool:
-    """Intenta abrir una conexión TCP asíncrona y cierra inmediatamente si responde."""
+    """Attempt an asynchronous TCP handshake and close immediately when the port accepts."""
     try:
         _reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port),
@@ -128,7 +128,7 @@ async def default_tcp_port_scanner(
     connect_timeout_sec: float = 1.0,
     inter_port_delay_sec: float = 0.05,
 ) -> set[int]:
-    """Escáner TCP asíncrono de baja prioridad y rate-limited para auditoría de port drift."""
+    """Low-priority, rate-limited asynchronous TCP scanner for periodic IoT port-drift audits."""
     open_ports: set[int] = set()
     total = len(ports)
     for index, port in enumerate(ports):
@@ -140,7 +140,7 @@ async def default_tcp_port_scanner(
 
 
 class SecurityMonitor:
-    """Evalúa eventos de red y auditorías periódicas de puertos para emitir SecurityAlert."""
+    """Evaluates network events, DNS logs, and periodic IoT port audits to emit `SecurityAlert`."""
 
     def __init__(
         self,
@@ -186,9 +186,10 @@ class SecurityMonitor:
         if config.network.gateway_mac is not None:
             self._known_macs.add(config.network.gateway_mac)
 
-        # Dueño de cada IP. Las entradas fijas (gateway y `static_ip`) son permanentes. Las
-        # aprendidas se limitan a `network.subnet`, lo que acota la tabla, y caducan tras
-        # `ip_conflict_window_sec` sin actividad para admitir los cambios de dirección por DHCP.
+        # Current MAC owner for each IPv4 address. Declared static entries (gateway and
+        # `devices[].static_ip`) never expire. Dynamically learned entries are restricted to
+        # `network.subnet` (bounding memory) and expire after `ip_conflict_window_sec` of silence
+        # so legitimate DHCP lease reassignments happen without false alerts.
         self._ip_owners: dict[str, _IpOwner] = {
             device.static_ip: _IpOwner(mac=device.mac, static=True)
             for device in config.devices
@@ -207,21 +208,21 @@ class SecurityMonitor:
         self._last_alert_at: dict[tuple[str, str], float] = {}
         self._arp_timestamps: dict[str, deque[float]] = {}
         self._last_port_scan_at: dict[str, float] = {}
-        # Líneas base en memoria utilizadas cuando SecurityMonitor opera sin DeviceRepository
-        # (p. ej. en pruebas aisladas), replicando la semántica acumulativa de SQLite.
+        # In-memory baseline mirrors used when `SecurityMonitor` runs without a `DeviceRepository`
+        # (for instance in isolated unit tests), matching SQLite's cumulative semantics.
         self._memory_baselines: dict[str, set[int]] = {}
         self._memory_dns_baselines: dict[str, tuple[float, set[str]]] = {}
 
     def set_iot_targets_provider(self, provider: IotTargetsProvider) -> None:
-        """Asocia el proveedor de dispositivos IoT en línea para el escaneo programado."""
+        """Attach the provider returning online IoT targets for scheduled port and DNS audits."""
         self._iot_targets_provider = provider
 
     def set_host_binding_provider(self, provider: HostBindingProvider) -> None:
-        """Asocia el proveedor de la IP y la MAC del propio host, que el sniffer no reporta."""
+        """Attach the provider returning this host's own `(ip, mac)`, which the sniffer filters."""
         self._host_binding_provider = provider
 
     async def initialize(self) -> None:
-        """Hidrata MACs conocidas y timestamps de escaneos IoT previos desde SQLite."""
+        """Hydrate previously seen MACs and IoT port-scan timestamps from SQLite."""
         if self._repository is None:
             return
         records = await self._repository.list_devices()
@@ -230,17 +231,25 @@ class SecurityMonitor:
         self._last_port_scan_at.update(await self._repository.list_iot_last_scans())
 
     def _resolve_event_mono(self, event: NetworkEvent) -> float:
-        """Devuelve la marca monotónica del evento para ventanas en memoria inmunes a NTP.
+        """Return the monotonic timestamp for `event` so in-memory windows stay immune to NTP.
 
-        En ejecución real los productores informan `event.monotonic_ts` (`time.monotonic`). Cuando
-        se inyectan eventos sin esa marca (p. ej. en pruebas con reloj virtual), se usa el reloj
-        monotónico configurado o `event.timestamp` para mantener una línea temporal coherente.
+        Live producers attach `event.monotonic_ts` from `time.monotonic()`. When callers inject
+        synthetic events without it (such as unit tests with a virtual clock), fall back to the
+        injected monotonic clock or `event.timestamp` to preserve deterministic timelines.
         """
         if event.monotonic_ts is not None:
             return event.monotonic_ts
         if self._monotonic is not time.monotonic:
             return self._monotonic()
         return event.timestamp
+
+    def _resolve_dns_mono(self, entry: DnsQueryEntry) -> float:
+        """Return the monotonic timestamp for a DNS query entry using the same fallback rules."""
+        if entry.monotonic_ts is not None:
+            return entry.monotonic_ts
+        if self._monotonic is not time.monotonic:
+            return self._monotonic()
+        return entry.timestamp
 
     def _cooldown_ready(self, event_type: str, mac: str, now: float) -> bool:
         key = (event_type, mac)
@@ -251,7 +260,7 @@ class SecurityMonitor:
         return True
 
     def prune_stale_state(self, now: float) -> None:
-        """Limpia ventanas, cooldowns y dueños de IP expirados para mantener RAM acotada 24/7."""
+        """Evict expired ARP windows, alert cooldowns, and dynamic IP owners to keep RAM bounded."""
         arp_cutoff = now - self._arp_storm_window_sec
         for mac in list(self._arp_timestamps):
             window = self._arp_timestamps[mac]
@@ -270,23 +279,25 @@ class SecurityMonitor:
             if not owner.static and owner.last_seen < owner_cutoff:
                 del self._ip_owners[ip]
 
-    def refresh_host_binding(self, now: float) -> None:
-        """Registra al propio host como dueño activo de su IP actual.
+    def refresh_host_binding(self, now: float | None = None) -> None:
+        """Register the local host as the active owner of its current capture-interface IPv4.
 
-        Sentinel conoce su dirección de primera mano, de modo que sustituye a cualquier dueño
-        aprendido de la red. Solo prevalece una IP fija declarada en config.yaml.
+        Sentinel reads its own interface address directly from the kernel, so it supersedes any
+        dynamically learned owner for that IP. Explicit static IPs in `config.yaml` still take
+        precedence.
         """
         binding = self._host_binding_provider() if self._host_binding_provider else None
         if binding is None:
             return
         ip, mac = binding
+        current = self._monotonic() if now is None else now
         self._owner_names.setdefault(mac, "sentinel")
         owner = self._ip_owners.get(ip)
         if owner is None or not owner.static:
-            self._ip_owners[ip] = _IpOwner(mac=mac, last_seen=now)
+            self._ip_owners[ip] = _IpOwner(mac=mac, last_seen=current)
 
     def forget_macs(self, macs: Iterable[str]) -> None:
-        """Olvida MACs expulsadas por StateEngine: si reaparecen, vuelven a emitir NEW_DEVICE."""
+        """Remove evicted MACs from `_known_macs` so returning hosts emit `NEW_DEVICE` again."""
         self._known_macs.difference_update(macs)
 
     async def _dispatch_alert(self, alert: SecurityAlert) -> None:
@@ -306,12 +317,12 @@ class SecurityMonitor:
             await self._mqtt_bridge.publish_alert(alert)
             self._alert_raised_at = self._monotonic()
         if self._notifier is not None:
-            # El notificador decide si va a Telegram (CRITICAL o telegram.notify_event_types).
-            # Envío en segundo plano: un Telegram lento no debe congelar la FSM de presencia.
+            # `TelegramNotifier` filters by severity and `notify_event_types` and delivers
+            # asynchronously so slow outbound HTTP calls never stall presence processing.
             self._notifier.enqueue_alert(alert)
 
         logger.warning(
-            "Alerta de seguridad [%s] %s (mac=%s, ip=%s, details=%s)",
+            "Security alert [%s] %s (mac=%s, ip=%s, details=%s)",
             alert.severity,
             alert.event_type,
             alert.mac,
@@ -320,7 +331,7 @@ class SecurityMonitor:
         )
 
     async def clear_expired_alert(self, now: float | None = None) -> bool:
-        """Devuelve el sensor de problema a `OFF` si pasó `alert_hold_sec` sin alertas nuevas."""
+        """Reset the Home Assistant problem sensor to `OFF` once `alert_hold_sec` has elapsed."""
         if self._alert_raised_at is None or self._mqtt_bridge is None:
             return False
         current = self._monotonic() if now is None else now
@@ -329,7 +340,7 @@ class SecurityMonitor:
         await self._mqtt_bridge.clear_alert()
         self._alert_raised_at = None
         logger.info(
-            "Sensor de alerta de seguridad restablecido a OFF tras %ds sin alertas nuevas",
+            "Security alert sensor reset to OFF after %ds with no new alerts",
             self._config.security.alert_hold_sec,
         )
         return True
@@ -343,11 +354,11 @@ class SecurityMonitor:
         *,
         event_mono: float,
     ) -> SecurityAlert | None:
-        """Emite ARP_MAC_MISMATCH si la MAC declarada en el ARP no es la que envió la trama."""
+        """Emit `ARP_MAC_MISMATCH` when ARP `hwsrc` disagrees with the Ethernet source address."""
         if event.frame_mac is None or not self._is_forged_frame(event):
             return None
-        # El cooldown se aplica al emisor de la trama: un repetidor que aún no figura en
-        # `arp_proxy_macs` da un aviso por minuto en total y no uno por cada cliente.
+        # Cooldown is keyed on the L2 frame sender so an unlisted Wi-Fi repeater rewriting traffic
+        # for many clients produces at most one alert per minute instead of one per client.
         if not self._cooldown_ready("ARP_MAC_MISMATCH", event.frame_mac, event_mono):
             return None
         return SecurityAlert(
@@ -370,12 +381,13 @@ class SecurityMonitor:
         *,
         event_mono: float,
     ) -> SecurityAlert | None:
-        """Emite IP_SPOOF si un ARP reclama una IP que pertenece a otra MAC, y aprende dueños.
+        """Emit `IP_SPOOF` when an ARP claims another MAC's IPv4, and maintain dynamic IP owners.
 
-        Hay dos casos: una IP fija declarada en config.yaml, que nunca cambia de dueño (CRITICAL),
-        y una IP aprendida cuyo dueño estaba activo hace menos de `ip_conflict_window_sec`
-        (WARNING: es un conflicto de direcciones o una suplantación). Si el dueño aprendido lleva
-        más tiempo callado, se asume una reasignación de DHCP y la IP cambia de manos en silencio.
+        Two ownership tiers exist: static IPs configured in `config.yaml`, which never expire and
+        trigger `CRITICAL` alerts, and dynamically learned IPs whose previous owner was active
+        within `ip_conflict_window_sec`, which trigger `WARNING` (`live_conflict`). Once a
+        dynamic owner has been quiet past that window, ownership transfers silently to accommodate
+        normal DHCP lease reuse.
         """
         if event.ip is None:
             return None
@@ -386,8 +398,8 @@ class SecurityMonitor:
                 owner.last_seen = max(owner.last_seen, event_mono)
             return None
 
-        # Solo el ARP reclama una IP ante la red. Un DHCP REQUEST lleva la dirección que el cliente
-        # solicita, a menudo la última que tuvo, y el servidor puede negársela.
+        # Only ARP asserts L2->L3 address ownership on the segment. A DHCP REQUEST merely asks for
+        # a preferred IP (often the client's previous lease) that the DHCP server may still deny.
         if event.source != "arp" or event.mac in self._arp_proxy_macs:
             return None
 
@@ -398,8 +410,8 @@ class SecurityMonitor:
                 self._ip_owners[event.ip] = _IpOwner(mac=event.mac, last_seen=event_mono)
             return None
 
-        # La clave incluye la IP: un ataque de intermediario reclama con la misma MAC la dirección
-        # de sus dos víctimas y ambas deben alertar.
+        # Include the claimed IP in the cooldown key: a man-in-the-middle attacker claims both
+        # victims' IPs from the same MAC, and both claims must raise alerts independently.
         if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{event.ip}", event_mono):
             return None
         return SecurityAlert(
@@ -423,7 +435,7 @@ class SecurityMonitor:
         *,
         persist_new_device: bool = True,
     ) -> list[SecurityAlert]:
-        """Inspecciona un evento de red para detectar intrusos, spoofing y tormentas ARP."""
+        """Inspect a network event for unknown MACs, ARP spoofing, mismatches, and ARP storms."""
         event_mono = self._resolve_event_mono(event)
         alerts: list[SecurityAlert] = [
             alert
@@ -435,16 +447,17 @@ class SecurityMonitor:
         ]
 
         forged = self._is_forged_frame(event)
-        # En tramas ARP falsificadas (`hwsrc != Ether.src` fuera de `arp_proxy_macs`), la identidad
-        # real en la red física es `frame_mac` y `psrc` no es fiable: evaluar NEW_DEVICE y ARP_STORM
-        # sobre `sender_mac` impide evadir ambas reglas rotando `hwsrc` falsos.
+        # For forged ARP frames (`hwsrc != Ether.src` outside `arp_proxy_macs`), the true L2
+        # emitter on the wire is `frame_mac` and the claimed `psrc` cannot be trusted. Evaluating
+        # `NEW_DEVICE` and `ARP_STORM` against `sender_mac` prevents bypassing either rule by
+        # rotating fake `hwsrc` addresses.
         sender_mac = event.frame_mac if (forged and event.frame_mac is not None) else event.mac
         sender_ip = None if forged else event.ip
 
-        # Dispositivos desconocidos: la primera vez que aparece una MAC que no está en config.yaml
-        # ni en SQLite se registra como `untrusted` y se emite NEW_DEVICE una única vez, salvo que
-        # StateEngine la expulse por antigüedad (`forget_macs`) y reaparezca. La caché
-        # `_known_macs` evita consultar SQLite en cada paquete de dispositivos ya vistos.
+        # Unknown devices: the first appearance of a MAC absent from both `config.yaml` and SQLite
+        # records it as `untrusted` and raises `NEW_DEVICE` once (until evicted by `StateEngine`
+        # after prolonged inactivity via `forget_macs`). `_known_macs` serves as an in-memory fast
+        # path so steady-state packets never hit SQLite.
         if self._config.security.detect_unknown_macs and sender_mac not in self._known_macs:
             existing = (
                 await self._repository.get_device(sender_mac)
@@ -485,12 +498,12 @@ class SecurityMonitor:
                     )
                 )
 
-        # ARP_STORM: ventana deslizante de marcas de tiempo por MAC. Superar el umbral dentro de la
-        # ventana suele indicar un escaneo de la red o un equipo averiado. Solo cuenta el ARP
-        # capturado: las respuestas al barrido suave son tráfico provocado por el propio demonio.
+        # ARP_STORM: per-MAC sliding timestamp window. Exceeding the threshold typically points to
+        # an aggressive LAN scan or a malfunctioning host. Only passively captured ARP counts;
+        # `probe` events are replies solicited by our own prober.
         if event.source == "arp":
-            # `run` ya poda este mapa cada `housekeeping_interval_sec`; el umbral lo acota también
-            # si entre dos pasadas aparece una ráfaga de MACs distintas (p. ej. un flood ARP).
+            # `run()` prunes this table every `housekeeping_interval_sec`; this cap also bounds
+            # memory if a burst of distinct source MACs arrives between housekeeping ticks.
             if len(self._arp_timestamps) > 256:
                 self.prune_stale_state(event_mono)
             window = self._arp_timestamps.setdefault(sender_mac, deque())
@@ -527,7 +540,7 @@ class SecurityMonitor:
         last_seen: float,
         grace_period_sec: int,
     ) -> SecurityAlert | None:
-        """Emite IOT_OFFLINE (WARNING) cuando un dispositivo `iot` agota su gracia y pasa a AWAY."""
+        """Emit `IOT_OFFLINE` (`WARNING`) when an `iot` device exhausts grace and enters `AWAY`."""
         if (
             not self._config.security.iot_offline_alerts
             or transition.role != "iot"
@@ -552,7 +565,7 @@ class SecurityMonitor:
         return alert
 
     async def scan_iot_ports(self, ip: str, mac: str) -> SecurityAlert | None:
-        """Compara puertos abiertos de un dispositivo IoT frente a su línea base en SQLite."""
+        """Compare open TCP ports on an IoT device against its persisted baseline in SQLite."""
         normalized_mac = normalize_mac(mac)
         now = self._clock()
         open_ports = await self._port_scanner(ip, self._config.security.monitored_iot_ports)
@@ -571,7 +584,7 @@ class SecurityMonitor:
 
         if not has_baseline:
             logger.info(
-                "Línea base de puertos IoT creada para %s (%s): %s",
+                "IoT port baseline created for %s (%s): %s",
                 normalized_mac,
                 ip,
                 sorted(open_ports),
@@ -602,7 +615,7 @@ class SecurityMonitor:
         *,
         stop_event: asyncio.Event | None = None,
     ) -> list[SecurityAlert]:
-        """Escanea con concurrencia acotada los dispositivos IoT en línea cuyo intervalo venció."""
+        """Audit online IoT devices whose port-drift interval has elapsed, with bounded workers."""
         if not self._config.security.port_drift_enabled or self._iot_targets_provider is None:
             return []
 
@@ -611,8 +624,8 @@ class SecurityMonitor:
         due_targets = [
             target
             for target in self._iot_targets_provider()
-            # Solo dispositivos activos (HOME): uno en GRACE puede estar dormido y produciría una
-            # línea base vacía que luego dispararía PORT_DRIFT falsos. Se escanea al volver.
+            # Restrict port audits to `HOME` devices: scanning a device in `GRACE` while it is
+            # asleep could record an empty baseline and later produce false `PORT_DRIFT` alerts.
             if target.state == PresenceState.HOME
             and (
                 (last_scan := self._last_port_scan_at.get(target.mac)) is None
@@ -632,7 +645,7 @@ class SecurityMonitor:
         return [alert for alert in results if alert is not None]
 
     async def inspect_dns_queries(self, queries: Sequence[DnsQueryEntry]) -> list[SecurityAlert]:
-        """Correlaciona logs DNS con dispositivos IoT activos y detecta dominios anómalos."""
+        """Correlate DNS queries with online IoT devices and raise alerts for anomalous domains."""
         if self._iot_targets_provider is None or not queries:
             return []
 
@@ -659,20 +672,24 @@ class SecurityMonitor:
         suspicious_suffixes = self._config.dns.suspicious_suffixes
 
         for target, device_entries in grouped.values():
-            # Los dominios de cada dispositivo IoT se separan en dos grupos con trato distinto:
-            # - Los dominios intrínsecamente sospechosos (túnel, sufijo de riesgo o DGA) emiten
-            #   CRITICAL de inmediato incluso durante el aprendizaje y se excluyen de
-            #   `benign_entries` para no contaminar nunca la línea base.
-            # - Los dominios benignos alimentan la línea base durante `learning_period_hours`;
-            #   pasada esa ventana, todos los dominios inéditos de un mismo lote se incorporan al
-            #   conjunto conocido y se agrupan en un único WARNING (`new_domain`) protegido por
-            #   cooldown por dispositivo, evitando ráfagas de rearmes MQTT ante CDNs rotativos.
+            # Partition each IoT device's queries into two tiers with distinct handling:
+            # - Intrinsically suspicious domains (tunnel length, risky suffix, or DGA entropy)
+            #   raise `CRITICAL` immediately—even during the learning window—and are excluded from
+            #   `benign_entries` so they can never pollute the device's learned baseline.
+            # - Benign domains populate the baseline during `learning_period_hours`; after that,
+            #   any unseen domains within a poll batch are added to the baseline and coalesced
+            #   into a single per-device cooldown-gated `WARNING` (`new_domain`) so rotating CDN
+            #   hostnames do not cause alert-rearm bursts in MQTT.
             benign_entries: list[DnsQueryEntry] = []
             for entry in device_entries:
                 suspicious_reason = classify_suspicious_domain(entry.domain, suspicious_suffixes)
                 if suspicious_reason is not None:
                     cooldown_key = f"{target.mac}:{entry.domain}"
-                    if self._cooldown_ready("DNS_ANOMALY", cooldown_key, entry.timestamp):
+                    if self._cooldown_ready(
+                        "DNS_ANOMALY",
+                        cooldown_key,
+                        self._resolve_dns_mono(entry),
+                    ):
                         alerts.append(
                             SecurityAlert(
                                 severity="CRITICAL",
@@ -724,7 +741,7 @@ class SecurityMonitor:
             if new_domain_entries and self._cooldown_ready(
                 "DNS_ANOMALY_NEW_DOMAIN",
                 target.mac,
-                new_domain_entries[-1].timestamp,
+                self._resolve_dns_mono(new_domain_entries[-1]),
             ):
                 first = new_domain_entries[0]
                 alerts.append(
@@ -764,15 +781,15 @@ class SecurityMonitor:
         return alerts
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Ejecuta mantenimiento periódico y el escaneo diario de port drift hasta `stop_event`."""
+        """Run periodic housekeeping and scheduled IoT port-drift audits until `stop_event`."""
         port_drift_enabled = self._config.security.port_drift_enabled
         if port_drift_enabled:
             logger.info(
-                "Planificador de port drift IoT iniciado (intervalo=%dh)",
+                "IoT port-drift scheduler started (interval=%dh)",
                 self._config.security.port_drift_interval_hours,
             )
         else:
-            logger.info("Escaneo de port drift IoT deshabilitado por configuración")
+            logger.info("IoT port-drift scanning disabled by configuration")
 
         last_scan_check: float | None = None
         scan_task: asyncio.Task[list[SecurityAlert]] | None = None
@@ -784,10 +801,10 @@ class SecurityMonitor:
                 await self.clear_expired_alert(mono_now)
                 if scan_task is not None and scan_task.done():
                     if not scan_task.cancelled() and (exc := scan_task.exception()) is not None:
-                        logger.warning("Error durante el escaneo de port drift IoT: %s", exc)
+                        logger.warning("IoT port-drift scan failed: %s", exc)
                     scan_task = None
-                # Cadencia con reloj monotónico: un ajuste NTP no debe pausar ni duplicar escaneos.
-                # Se ejecuta en segundo plano para no bloquear el housekeeping ni el apagado limpio.
+                # Schedule checks against the monotonic clock so NTP steps never skip or double-run
+                # audits. Run scans in a background task so housekeeping and shutdown stay prompt.
                 if (
                     port_drift_enabled
                     and scan_task is None

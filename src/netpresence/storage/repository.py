@@ -1,4 +1,4 @@
-"""Repositorio asíncrono de dispositivos, historial de eventos y líneas base IoT (puertos y DNS)."""
+"""Asynchronous SQLite repository for devices, event history, and IoT port/DNS baselines."""
 
 import asyncio
 import contextlib
@@ -89,7 +89,7 @@ def _row_to_device_record(row: aiosqlite.Row) -> DeviceRecord:
 
 
 class DeviceRepository:
-    """Acceso asíncrono a SQLite con `PRAGMA journal_mode=WAL` y `synchronous=NORMAL`."""
+    """Asynchronous SQLite access configured with `journal_mode=WAL` and `synchronous=NORMAL`."""
 
     def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self._db_path = db_path
@@ -103,10 +103,10 @@ class DeviceRepository:
 
     @contextlib.asynccontextmanager
     async def batch(self) -> AsyncIterator[None]:
-        """Agrupa múltiples escrituras en una única transacción SQLite para reducir fsync.
+        """Group multiple writes into a single SQLite transaction to minimize `fsync` overhead.
 
-        Admite anidamiento mediante `_batch_depth`: solo el bloque más externo ejecuta `commit()`
-        al salir con éxito o `rollback()` si se propaga una excepción.
+        Supports re-entrant nesting via `_batch_depth`: only the outermost context executes
+        `commit()` on normal exit or `rollback()` if an exception propagates.
         """
         conn = self._require_conn()
         self._batch_depth += 1
@@ -137,19 +137,19 @@ class DeviceRepository:
 
     def _require_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
-            raise RuntimeError("DeviceRepository no está conectado")
+            raise RuntimeError("DeviceRepository is not connected")
         return self._conn
 
     async def connect(self) -> None:
-        """Abre la conexión SQLite, habilita modo WAL y aplica `SCHEMA_SQL`."""
+        """Open the SQLite connection, enable WAL mode, and ensure `SCHEMA_SQL` is applied."""
         if self._conn is not None:
             return
 
         if self._read_only:
             if not self._db_path.is_file():
-                raise FileNotFoundError(f"Base de datos no encontrada: {self._db_path}")
-            # La apertura por URI con `mode=ro` impide crear archivos vacíos o ejecutar DDL en
-            # consultas CLI, y permite leer en paralelo mientras el demonio escribe en modo WAL.
+                raise FileNotFoundError(f"Database not found: {self._db_path}")
+            # Opening with URI `mode=ro` guarantees CLI inspection commands never create empty DB
+            # files or run DDL, while allowing concurrent reads alongside a WAL-mode writer daemon.
             uri = f"{self._db_path.resolve().as_uri()}?mode=ro"
             conn = await aiosqlite.connect(uri, uri=True)
             conn.row_factory = aiosqlite.Row
@@ -160,9 +160,9 @@ class DeviceRepository:
         await asyncio.to_thread(self._db_path.parent.mkdir, parents=True, exist_ok=True)
         conn = await aiosqlite.connect(self._db_path)
         conn.row_factory = aiosqlite.Row
-        # WAL habilita lecturas externas (consultas sqlite3 o copias en caliente) sin bloquear al
-        # demonio; `synchronous=NORMAL` reduce fsync en tarjetas SD/eMMC preservando consistencia
-        # ante caídas del proceso; `busy_timeout` absorbe bloqueos breves de respaldo.
+        # WAL allows external readers (CLI queries or online backups) without blocking writes;
+        # `synchronous=NORMAL` cuts `fsync` wear on SD/eMMC storage while remaining crash-safe for
+        # process failures; `busy_timeout` absorbs brief contention during backups.
         await conn.execute("PRAGMA journal_mode=WAL;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA foreign_keys=ON;")
@@ -172,18 +172,18 @@ class DeviceRepository:
         self._conn = conn
 
     async def close(self) -> None:
-        """Ejecuta checkpoint WAL truncado y cierra la conexión SQLite de forma segura."""
+        """Run a truncating WAL checkpoint and close the SQLite connection cleanly."""
         if self._conn is not None:
             if not self._read_only:
-                # Consolida las páginas pendientes del WAL en el archivo `.db` principal y trunca el
-                # `.db-wal` a cero bytes para dejar el repositorio autocontenido al detenerse.
+                # Fold remaining WAL frames back into the main `.db` file and truncate `.db-wal` to
+                # zero bytes so the database is self-contained on shutdown.
                 with contextlib.suppress(aiosqlite.Error):
                     await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             await self._conn.close()
             self._conn = None
 
     async def get_journal_mode(self) -> str:
-        """Retorna el modo de journal activo de SQLite (esperado: `wal`)."""
+        """Return the active SQLite journal mode (expected: `wal`)."""
         conn = self._require_conn()
         async with conn.execute("PRAGMA journal_mode;") as cursor:
             row = await cursor.fetchone()
@@ -203,13 +203,13 @@ class DeviceRepository:
         is_randomized: bool = False,
         state: PresenceState = PresenceState.AWAY,
     ) -> None:
-        """Inserta o actualiza un dispositivo preservando campos previamente conocidos.
+        """Insert or update a device row while preserving previously learned metadata.
 
-        Si `slug` ya pertenece a otra MAC (p. ej. un teléfono reemplazado que conserva su slug en
-        config.yaml), se libera de la MAC anterior para respetar la restricción UNIQUE. En caso de
-        conflicto sobre `mac`, `COALESCE` evita borrar IP o hostname previos cuando llegan tramas
-        sin esos metadatos (como un ARP Probe), `role` nunca se degrada a `untrusted` desde eventos
-        pasivos y `MAX(last_seen)` protege frente a marcas temporales desordenadas.
+        If `slug` is currently attached to a different MAC (such as hardware replacement reusing an
+        existing slug in `config.yaml`), clear it from the previous row first to satisfy the UNIQUE
+        constraint. On MAC conflict, `COALESCE` preserves known IPs and hostnames when metadata-free
+        frames (like ARP probes) arrive, `role` is never downgraded to `untrusted` by passive
+        events, and `MAX(last_seen)` guards against out-of-order timestamps.
         """
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
@@ -239,6 +239,10 @@ class DeviceRepository:
                     WHEN excluded.is_randomized != 0 THEN 1
                     ELSE devices.is_randomized
                 END,
+                first_seen = CASE
+                    WHEN devices.first_seen <= 0.0 THEN excluded.first_seen
+                    ELSE devices.first_seen
+                END,
                 last_seen = MAX(devices.last_seen, excluded.last_seen),
                 state = excluded.state
             """,
@@ -259,11 +263,11 @@ class DeviceRepository:
         await self._maybe_commit(conn)
 
     async def demote_unconfigured_devices(self, configured_macs: Collection[str]) -> int:
-        """Degrada a `untrusted` y sin slug los dispositivos que ya no están en config.yaml."""
+        """Demote devices no longer present in `config.yaml` to `untrusted` and clear their slug."""
         conn = self._require_conn()
         normalized = sorted({normalize_mac(mac) for mac in configured_macs})
-        # `json_each(?)` enlaza la lista completa como un único parámetro JSON, evitando construir
-        # cláusulas `IN (?, ?, ...)` dinámicas y funcionando sin casos especiales con lista vacía.
+        # `json_each(?)` binds the entire MAC set as a single JSON parameter, avoiding dynamic
+        # `IN (?, ?, ...)` SQL generation and handling empty collections uniformly.
         cursor = await conn.execute(
             """
             UPDATE devices
@@ -286,7 +290,7 @@ class DeviceRepository:
         last_ip: str | None = None,
         hostname: str | None = None,
     ) -> None:
-        """Actualiza el estado y metadatos recientes de un dispositivo existente."""
+        """Update presence state and recent metadata for an existing device row."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         await conn.execute(
@@ -313,7 +317,7 @@ class DeviceRepository:
         await self._maybe_commit(conn)
 
     async def get_device(self, mac: str) -> DeviceRecord | None:
-        """Obtiene el registro persistido para una MAC o `None` si no existe."""
+        """Fetch the persisted record for `mac`, or `None` if absent."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         async with conn.execute(
@@ -329,7 +333,7 @@ class DeviceRepository:
         return _row_to_device_record(row) if row is not None else None
 
     async def list_devices(self) -> list[DeviceRecord]:
-        """Retorna todos los dispositivos persistidos ordenados por MAC."""
+        """Return all persisted devices ordered ascending by MAC."""
         conn = self._require_conn()
         async with conn.execute(
             """
@@ -350,7 +354,7 @@ class DeviceRepository:
         event_type: str,
         payload: dict[str, Any],
     ) -> None:
-        """Registra un evento de transición o alerta en `events_log`."""
+        """Append a state transition or security alert row to `events_log`."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         await conn.execute(
@@ -363,7 +367,7 @@ class DeviceRepository:
         await self._maybe_commit(conn)
 
     async def list_recent_events(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Consulta los eventos más recientes de `events_log`."""
+        """Return the most recent rows from `events_log`, newest first."""
         conn = self._require_conn()
         async with conn.execute(
             """
@@ -387,7 +391,7 @@ class DeviceRepository:
         ]
 
     async def get_iot_port_baseline(self, mac: str) -> tuple[bool, set[int], float | None]:
-        """Obtiene `(has_baseline, open_ports, last_scan_ts)` desde `iot_port_baseline`."""
+        """Return `(has_baseline, open_ports, last_scan_ts)` from `iot_port_baseline`."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         async with conn.execute(
@@ -413,12 +417,12 @@ class DeviceRepository:
         open_ports: set[int] | frozenset[int],
         timestamp: float,
     ) -> None:
-        """Guarda o actualiza la línea base de puertos IoT de un dispositivo.
+        """Create or cumulatively update the TCP port baseline for an IoT device.
 
-        Siempre se escribe una fila centinela con `port=0` (no es un puerto TCP válido). Así un
-        dispositivo auditado sin ningún puerto abierto sigue teniendo línea base, y su `last_seen`
-        registra la fecha del último escaneo. `get_iot_port_baseline` excluye esa fila al devolver
-        los puertos. Los puertos se acumulan: uno que se cierra no se elimina de la línea base.
+        Always stores a sentinel row with `port=0` (not a valid TCP port) so devices audited with
+        zero open ports still have a recorded baseline and `last_seen` tracks the latest scan time.
+        `get_iot_port_baseline` strips `port=0` when returning open ports. Baselines are additive:
+        closing a previously seen port does not delete it from the baseline.
         """
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
@@ -436,7 +440,7 @@ class DeviceRepository:
         await self._maybe_commit(conn)
 
     async def list_iot_last_scans(self) -> dict[str, float]:
-        """Retorna el último timestamp de escaneo de puertos registrado por cada MAC IoT."""
+        """Return the latest port-audit timestamp persisted for each IoT MAC."""
         conn = self._require_conn()
         async with conn.execute(
             """
@@ -449,7 +453,7 @@ class DeviceRepository:
         return {str(row["mac"]): float(row["last_scan"]) for row in rows}
 
     async def prune_events(self, *, older_than_ts: float) -> int:
-        """Elimina registros de `events_log` anteriores a `older_than_ts` usando idx_events_ts."""
+        """Delete `events_log` entries older than `older_than_ts` using `idx_events_ts`."""
         conn = self._require_conn()
         cursor = await conn.execute(
             "DELETE FROM events_log WHERE timestamp < ?",
@@ -459,7 +463,7 @@ class DeviceRepository:
         return int(cursor.rowcount) if cursor.rowcount is not None and cursor.rowcount > 0 else 0
 
     async def delete_untrusted_devices(self, macs: Collection[str]) -> int:
-        """Elimina de `devices` las MACs indicadas, solo si su rol persistido es `untrusted`."""
+        """Delete the specified MACs from `devices`, guarded strictly to `role = 'untrusted'`."""
         conn = self._require_conn()
         normalized = sorted({normalize_mac(mac) for mac in macs})
         cursor = await conn.execute(
@@ -474,7 +478,7 @@ class DeviceRepository:
         return int(cursor.rowcount) if cursor.rowcount is not None and cursor.rowcount > 0 else 0
 
     async def prune_orphan_iot_baselines(self, active_iot_macs: Collection[str]) -> int:
-        """Elimina líneas base de puertos y DNS de MACs que ya no figuran como IoT activas."""
+        """Delete port and DNS baseline rows for MACs no longer configured as active IoT devices."""
         conn = self._require_conn()
         normalized = json.dumps(sorted({normalize_mac(mac) for mac in active_iot_macs}))
         ports_cur = await conn.execute(
@@ -503,7 +507,7 @@ class DeviceRepository:
         return ports_deleted + dns_deleted
 
     async def prune_iot_dns_baseline(self, *, older_than_ts: float) -> int:
-        """Elimina dominios antiguos de `iot_dns_baseline` conservando el ancla `__baseline__`."""
+        """Prune inactive domains from `iot_dns_baseline` while preserving `__baseline__`."""
         conn = self._require_conn()
         cursor = await conn.execute(
             """
@@ -517,7 +521,7 @@ class DeviceRepository:
         return int(cursor.rowcount) if cursor.rowcount is not None and cursor.rowcount > 0 else 0
 
     async def reset_iot_baselines(self, mac: str) -> tuple[int, int]:
-        """Elimina las líneas base de puertos y DNS de una MAC para reaprenderlas desde cero."""
+        """Clear both port and DNS baselines for `mac` so they are learned again from scratch."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         ports_cur = await conn.execute(
@@ -540,7 +544,7 @@ class DeviceRepository:
         return ports_deleted, dns_deleted
 
     async def get_iot_dns_baseline(self, mac: str) -> tuple[float | None, set[str]]:
-        """Obtiene `(baseline_started_at, known_domains)` desde `iot_dns_baseline`."""
+        """Return `(baseline_started_at, known_domains)` from `iot_dns_baseline`."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
         async with conn.execute(
@@ -566,12 +570,11 @@ class DeviceRepository:
         domains: set[str] | frozenset[str],
         timestamp: float,
     ) -> None:
-        """Registra dominios observados en la línea base DNS de un dispositivo IoT.
+        """Record observed domains in an IoT device's DNS baseline.
 
-        Siempre se inserta la fila centinela `"__baseline__"` (análoga a `port=0` en
-        `iot_port_baseline`) para anclar en `MIN(first_seen)` el inicio de la ventana de
-        aprendizaje aunque el lote llegue vacío. `get_iot_dns_baseline` excluye esta marca al
-        devolver los dominios aprendidos.
+        Always writes a `"__baseline__"` sentinel row (mirroring `port=0` in `iot_port_baseline`)
+        so `MIN(first_seen)` anchors the start of the learning window even when a batch contains
+        no domains. `get_iot_dns_baseline` filters out this sentinel when returning learned names.
         """
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
@@ -590,7 +593,7 @@ class DeviceRepository:
         await self._maybe_commit(conn)
 
     async def get_daemon_state(self, key: str) -> str | None:
-        """Obtiene un valor de estado operativo persistido por clave o `None` si no existe."""
+        """Fetch a persisted runtime state entry by key, or `None` if not present."""
         conn = self._require_conn()
         async with conn.execute(
             "SELECT value FROM daemon_state WHERE key = ?",
@@ -600,7 +603,7 @@ class DeviceRepository:
         return str(row["value"]) if row is not None else None
 
     async def set_daemon_state(self, key: str, value: str) -> None:
-        """Persiste un valor de estado operativo en `daemon_state`."""
+        """Persist a key-value runtime state entry in `daemon_state`."""
         conn = self._require_conn()
         await conn.execute(
             """

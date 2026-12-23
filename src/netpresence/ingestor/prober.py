@@ -1,4 +1,4 @@
-"""Sondeo activo: nudges unicast (ARP + UDP/5353 mDNS) en GRACE y barrido ARP suave de la subred."""
+"""Active probing: unicast nudges (UDP/5353 mDNS + ARP) in `GRACE` and soft ARP subnet sweeps."""
 
 import asyncio
 import contextlib
@@ -17,10 +17,10 @@ from netpresence.models import GraceTarget, NetworkEvent, normalize_mac
 
 logger = logging.getLogger(__name__)
 
-# Consulta mDNS (DNS-SD PTR `_services._dns-sd._udp.local.`) precodificada; la clase 0x8001 activa
-# el bit QU (respuesta unicast). Se envía por unicast al teléfono en GRACE: en reposo profundo
-# muchos teléfonos solo despiertan la radio Wi-Fi al recibir tráfico dirigido a ellos. No hace
-# falta que respondan a la consulta: la presencia la confirma el ARP unicast enviado a continuación.
+# Pre-encoded mDNS query (DNS-SD PTR `_services._dns-sd._udp.local.`, class 0x8001 setting the QU
+# unicast-response bit). Sent directly over unicast to sleeping hosts in `GRACE`: many mobile Wi-Fi
+# stacks wake their radio only for unicast frames addressed to them. The device does not need to
+# answer mDNS itself; presence is confirmed by the unicast ARP request sent immediately afterward.
 _MDNS_WAKE_QUERY = bytes.fromhex(
     "000000000001000000000000095f7365727669636573075f646e732d7364045f756470056c6f63616c00000c8001"
 )
@@ -32,7 +32,7 @@ TargetsProvider = Callable[[], Sequence[GraceTarget]]
 
 
 def _send_udp_and_arp_nudge(interface: str, ip: str, mac: str) -> bool:
-    """Envía un paquete UDP:5353 + ARP unicast en hilo bloqueante y verifica respuesta ARP."""
+    """Send a UDP:5353 nudge plus unicast ARP on a worker thread and verify the ARP reply."""
     with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(0.2)
         sock.sendto(_MDNS_WAKE_QUERY, (ip, 5353))
@@ -41,10 +41,10 @@ def _send_udp_and_arp_nudge(interface: str, ip: str, mac: str) -> bool:
     try:
         reply = srp1(frame, iface=interface, timeout=1, verbose=False)
     except (OSError, ValueError, Scapy_Exception) as exc:
-        # Scapy lanza `ValueError` si la interfaz desaparece (p. ej. un adaptador USB desconectado).
-        # Tratar el fallo como ausencia de respuesta evita derribar el demonio mientras el
-        # supervisor del sniffer espera a que la interfaz vuelva a estar operativa.
-        logger.debug("Error en sondeo ARP unicast hacia %s (%s): %s", ip, mac, exc)
+        # Scapy raises `ValueError` if the interface vanishes (for example, an unplugged USB NIC).
+        # Treating transport failures as non-responses keeps the daemon alive while the sniffer
+        # supervisor waits for the link to recover.
+        logger.debug("Unicast ARP probe failed for %s (%s): %s", ip, mac, exc)
         return False
 
     if reply is None or not reply.haslayer(ARP):
@@ -55,8 +55,8 @@ def _send_udp_and_arp_nudge(interface: str, ip: str, mac: str) -> bool:
     except ValueError:
         return False
 
-    # Se exige coincidencia exacta con la MAC esperada: si el servidor DHCP reasignó `ip` a otro
-    # equipo mientras el dispositivo vigilado estaba ausente, su respuesta ARP no debe reanimarlo.
+    # Require an exact MAC match: if the DHCP server reassigned `ip` to another host while the
+    # tracked device was away, the new host's ARP reply must not falsely mark the old device home.
     return reply_mac == mac
 
 
@@ -66,7 +66,7 @@ def _arp_sweep_batch(
     inter_sec: float,
     timeout_sec: float,
 ) -> list[tuple[str, str]]:
-    """Envía ARP who-has broadcast a un lote de IPs y devuelve los pares `(ip, mac)` activos."""
+    """Send broadcast ARP requests for a batch of IPs and return active `(ip, mac)` pairs."""
     requested = set(ips)
     packets = [Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(op=1, pdst=ip) for ip in ips]
     try:
@@ -78,9 +78,9 @@ def _arp_sweep_batch(
             verbose=False,
         )
     except (OSError, ValueError, Scapy_Exception) as exc:
-        # Igual que en el sondeo unicast: una interfaz inexistente (ValueError) o sin permisos
-        # deja el lote sin respuestas en lugar de propagar la excepción al bucle del prober.
-        logger.debug("Error en barrido ARP sobre %s: %s", interface, exc)
+        # Mirror unicast probe resilience: a missing interface (`ValueError`) or transient socket
+        # denial yields an empty batch rather than tearing down the prober task.
+        logger.debug("ARP sweep batch failed on %s: %s", interface, exc)
         return []
 
     replies: list[tuple[str, str]] = []
@@ -99,7 +99,7 @@ def _arp_sweep_batch(
 
 
 async def _wait_or_stop(stop_event: asyncio.Event | None, delay_sec: float) -> bool:
-    """Espera `delay_sec` segundos o hasta `stop_event`; retorna `True` si se pidió parar."""
+    """Sleep `delay_sec` seconds or until `stop_event` fires; return `True` if stopping."""
     if stop_event is None:
         await asyncio.sleep(delay_sec)
         return False
@@ -111,13 +111,13 @@ async def _wait_or_stop(stop_event: asyncio.Event | None, delay_sec: float) -> b
 
 
 class ActiveProber:
-    """Despierta dispositivos Wi-Fi en Doze y descubre hosts silenciosos con un barrido suave.
+    """Wakes Doze-sleeping Wi-Fi devices and discovers quiet LAN hosts via soft ARP sweeps.
 
-    * GRACE: nudges unicast cada `probe_interval_sec` a los dispositivos conocidos en GRACE.
-    * Barrido suave: cada `sweep_interval_sec`, ARP who-has a todos los hosts de
-      `network.subnet` en lotes de `sweep_rate_pps` solicitudes por segundo como máximo.
+    * `GRACE` probing: sends unicast nudges every `probe_interval_sec` to known hosts in `GRACE`.
+    * Soft sweep: sends rate-limited ARP who-has probes across `network.subnet` every
+      `sweep_interval_sec`, capped at `sweep_rate_pps` requests per second.
 
-    Las respuestas se encolan como `NetworkEvent(source="probe")` en `event_queue`.
+    Responses are pushed onto `event_queue` as `NetworkEvent(source="probe")`.
     """
 
     def __init__(
@@ -172,26 +172,26 @@ class ActiveProber:
         try:
             self._event_queue.put_nowait(event)
         except asyncio.QueueFull:
-            logger.warning("event_queue llena; descartando respuesta probe de %s", event.mac)
+            logger.warning("event_queue full; dropping probe reply from %s", event.mac)
             return False
         return True
 
     async def probe_device(self, ip: str, mac: str) -> None:
-        """Envía UDP puerto 5353 + solicitud ARP unicast hacia un dispositivo en GRACE."""
+        """Send a UDP/5353 nudge and unicast ARP request to a single device in `GRACE`."""
         normalized_mac = normalize_mac(mac)
         responded = await self._probe_transport(ip, normalized_mac)
         if responded and self._enqueue_probe_event(ip, normalized_mac):
-            logger.debug("Respuesta ARP unicast recibida de %s (%s)", normalized_mac, ip)
+            logger.debug("Unicast ARP reply received from %s (%s)", normalized_mac, ip)
 
     async def probe_due_targets(self) -> int:
-        """Sondea todos los dispositivos en GRACE cuyo intervalo de sondeo haya vencido."""
+        """Probe all `GRACE` targets whose probe interval has elapsed."""
         if self._targets_provider is None:
             return 0
 
         targets = list(self._targets_provider())
         active_macs = {target.mac for target in targets}
-        # Se descarta el historial de MACs que salieron de GRACE para que, si vuelven a entrar,
-        # reciban su primer sondeo de inmediato sin esperar el remanente de un ciclo anterior.
+        # Drop probe timestamps once a MAC leaves `GRACE` so a subsequent return to `GRACE` gets
+        # probed immediately instead of waiting out the remainder of an earlier interval.
         for stale_mac in list(self._last_probed_at):
             if stale_mac not in active_macs:
                 del self._last_probed_at[stale_mac]
@@ -210,7 +210,7 @@ class ActiveProber:
         for target in due_targets:
             self._last_probed_at[target.mac] = mono_now
 
-        # El semáforo acota los sondeos bloqueantes simultáneos lanzados en el pool de hilos.
+        # Bound simultaneous blocking thread-pool probes via semaphore.
         async def _bounded_probe(target: GraceTarget) -> None:
             async with self._semaphore:
                 await self.probe_device(target.ip, target.mac)
@@ -219,9 +219,9 @@ class ActiveProber:
         return len(due_targets)
 
     async def sweep_subnet(self, stop_event: asyncio.Event | None = None) -> int:
-        """Barre `network.subnet` con ARP en lotes de `sweep_rate_pps` por segundo como máximo.
+        """Sweep `network.subnet` with ARP in batches capped at `sweep_rate_pps` per second.
 
-        Retorna cuántos hosts respondieron. Se interrumpe entre lotes si llega `stop_event`.
+        Returns the number of responding hosts and aborts cleanly between batches on `stop_event`.
         """
         batch_size = self._presence_config.sweep_rate_pps
         loop = asyncio.get_running_loop()
@@ -237,14 +237,14 @@ class ActiveProber:
                     responders += 1
 
             is_last_batch = start + batch_size >= len(self._sweep_hosts)
-            # Se descuenta la duración real del lote sobre el reloj monotónico para respetar la tasa
-            # máxima `sweep_rate_pps` sin acumular deriva entre iteraciones.
+            # Subtract elapsed batch time on the monotonic loop clock so the sweep honors
+            # `sweep_rate_pps` accurately without accumulating pacing drift.
             remaining = self._sweep_batch_period_sec - (loop.time() - batch_started)
             if not is_last_batch and remaining > 0 and await _wait_or_stop(stop_event, remaining):
                 break
 
         logger.debug(
-            "Barrido suave de %s completado: %d hosts respondieron",
+            "Soft sweep of %s completed: %d hosts responded",
             self._config.subnet,
             responders,
         )
@@ -264,16 +264,16 @@ class ActiveProber:
                 return
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Ejecuta los nudges en GRACE y el barrido suave periódico hasta recibir `stop_event`."""
+        """Run both `GRACE` probing and periodic subnet sweeps until `stop_event` is set."""
         sweep_active = self._presence_config.sweep_enabled and bool(self._sweep_hosts)
         logger.info(
-            "ActiveProber iniciado (probe_interval=%ds, barrido=%s)",
+            "ActiveProber started (probe_interval=%ds, sweep=%s)",
             self._presence_config.probe_interval_sec,
             (
-                f"{self._config.subnet} cada {self._presence_config.sweep_interval_sec}s "
-                f"a {self._presence_config.sweep_rate_pps} pps"
+                f"{self._config.subnet} every {self._presence_config.sweep_interval_sec}s "
+                f"at {self._presence_config.sweep_rate_pps} pps"
                 if sweep_active
-                else "deshabilitado"
+                else "disabled"
             ),
         )
         async with asyncio.TaskGroup() as task_group:

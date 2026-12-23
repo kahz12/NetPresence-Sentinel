@@ -1,4 +1,4 @@
-"""Cliente MQTT asíncrono con reconexión exponencial, LWT y Home Assistant Auto-Discovery."""
+"""Asynchronous MQTT client with exponential backoff, LWT, and Home Assistant Auto-Discovery."""
 
 import asyncio
 import contextlib
@@ -24,23 +24,23 @@ IOT_STATE_SUBTOPIC_TEMPLATE = "iot/{slug}/state"
 SECURITY_ALERT_STATE_SUBTOPIC = "security/alert/state"
 SECURITY_ALERT_ATTRS_SUBTOPIC = "security/alert/attrs"
 METRICS_SUMMARY_SUBTOPIC = "metrics/summary"
-# Tamaño máximo de la cola de salida. Cabe con holgura el discovery completo más las ráfagas
-# habituales; si el broker está caído mucho tiempo, se descartan los mensajes más antiguos en
-# lugar de crecer sin límite (el estado completo se republica al vaciarse la cola).
+# Outbound queue cap. Large enough for full discovery plus normal event bursts; during prolonged
+# broker outages the oldest messages are evicted instead of growing RAM unboundedly, and the
+# latest authoritative state is republished as soon as the queue drains.
 DEFAULT_MAX_OUTBOUND = 1000
-# Componentes de Home Assistant en los que el demonio declara entidades. Al conectar se revisan
-# sus configuraciones retenidas para retirar las que ya no corresponden a config.yaml.
+# Home Assistant entity domains declared by this daemon. On connect, retained discovery configs
+# under these domains are inspected to retire entities that no longer match `config.yaml`.
 DISCOVERY_COMPONENTS = ("device_tracker", "binary_sensor", "sensor")
 
 OrphanKind = Literal["discovery", "state"]
 _ORPHAN_LOG_MESSAGES: dict[OrphanKind, str] = {
-    "discovery": "Entidad huérfana retirada de Home Assistant (%s)",
-    "state": "Estado retenido huérfano borrado del broker (%s)",
+    "discovery": "Orphan entity removed from Home Assistant (%s)",
+    "state": "Orphan retained state cleared from broker (%s)",
 }
 
 
 class MqttMessageProtocol(Protocol):
-    """Contrato estructural mínimo para mensajes MQTT entrantes."""
+    """Minimal structural contract for incoming MQTT messages."""
 
     @property
     def topic(self) -> object: ...
@@ -53,7 +53,7 @@ class MqttMessageProtocol(Protocol):
 
 
 class MqttClientProtocol(Protocol):
-    """Contrato estructural compatible con `aiomqtt.Client` para facilitar pruebas."""
+    """Structural contract matching `aiomqtt.Client` for dependency injection in tests."""
 
     async def __aenter__(self) -> Self: ...
 
@@ -84,7 +84,7 @@ ClientFactory = Callable[[MqttConfig, aiomqtt.Will], MqttClientProtocol]
 
 @dataclass(frozen=True, slots=True)
 class MqttEnvelope:
-    """Mensaje saliente inmutable listo para publicarse en MQTT."""
+    """Immutable outbound MQTT message queued for publication."""
 
     topic: str
     payload: str
@@ -96,13 +96,13 @@ _DISCOVERY_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 def _entity_prefix(config: MqttConfig) -> str:
-    """Prefijo de `unique_id` y discovery derivado de `base_topic` para aislar instancias."""
+    """Derive a discovery/unique_id prefix from `base_topic` so multiple instances never collide."""
     cleaned = _DISCOVERY_SAFE_RE.sub("_", config.base_topic).strip("_")
     return cleaned or "netpresence"
 
 
 def build_device_info(config: MqttConfig) -> dict[str, Any]:
-    """Construye la metadata del dispositivo virtual NetPresence Sentinel en Home Assistant."""
+    """Build Home Assistant device metadata for the virtual NetPresence Sentinel device."""
     device_name = (
         "NetPresence Sentinel"
         if config.base_topic == "netpresence"
@@ -118,7 +118,7 @@ def build_device_info(config: MqttConfig) -> dict[str, Any]:
 
 
 def build_availability_info(config: MqttConfig) -> dict[str, str]:
-    """Construye el bloque de disponibilidad LWT compartido por todas las entidades HA."""
+    """Build the shared LWT availability block attached to every Home Assistant entity."""
     return {
         "topic": f"{config.base_topic}/{STATUS_SUBTOPIC}",
         "payload_available": "online",
@@ -130,7 +130,7 @@ def build_discovery_envelopes(
     config: MqttConfig,
     devices: Sequence[DeviceConfig],
 ) -> list[MqttEnvelope]:
-    """Genera todos los payloads de Home Assistant MQTT Auto-Discovery."""
+    """Build all Home Assistant MQTT Auto-Discovery configuration envelopes."""
     base = config.base_topic
     prefix = _entity_prefix(config)
     disc = config.discovery_prefix
@@ -139,9 +139,9 @@ def build_discovery_envelopes(
     envelopes: list[MqttEnvelope] = []
 
     for device in devices:
-        # Los roles se proyectan sobre dos plataformas de Home Assistant bajo el mismo dispositivo
-        # virtual y tópico LWT: `person` como `device_tracker` (home/not_home) para asociarse a
-        # personas, e `iot`/`infra` como `binary_sensor` de conectividad (online/offline).
+        # Map device roles onto two Home Assistant platforms sharing the same virtual device and
+        # LWT topic: `person` maps to `device_tracker` (`home`/`not_home`) for person binding,
+        # while `iot` and `infra` map to connectivity `binary_sensor` (`online`/`offline`).
         if device.role == "person":
             state_topic = f"{base}/{PRESENCE_SUBTOPIC_TEMPLATE.format(slug=device.slug)}"
             payload: dict[str, Any] = {
@@ -215,10 +215,10 @@ def build_presence_envelope(
     config: MqttConfig,
     transition: StateTransition,
 ) -> MqttEnvelope | None:
-    """Construye el mensaje MQTT para una transición de presencia o `None` si es silenciosa.
+    """Build the MQTT payload for a presence transition, or `None` for silent transitions.
 
-    Los equipos `untrusted` no tienen entidad en Home Assistant; las transiciones hacia y desde
-    `GRACE` se omiten para que el ahorro de energía Wi-Fi no provoque parpadeos en el estado.
+    `untrusted` devices have no Home Assistant entity, and transitions into or out of `GRACE` are
+    suppressed so transient Wi-Fi power saving never causes presence flapping.
     """
     if transition.role == "untrusted":
         return None
@@ -251,7 +251,7 @@ def _decode_payload(raw_payload: object) -> str:
 
 
 def _declares_device(payload: str, identifier: str) -> bool:
-    """Indica si un payload de discovery pertenece al dispositivo virtual con `identifier`."""
+    """Return whether a discovery JSON payload belongs to the virtual device `identifier`."""
     try:
         data = json.loads(payload)
     except ValueError:
@@ -262,11 +262,11 @@ def _declares_device(payload: str, identifier: str) -> bool:
 
 
 def _default_client_factory(config: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
-    """Construye el cliente `aiomqtt.Client` aplicando parámetros TLS solo cuando está activo."""
-    # `TLSParameters` delega la lectura del certificado al pool de hilos que `aiomqtt` usa al
-    # conectar (sin bloquear el event loop en reconexiones) y configura `PROTOCOL_TLS_CLIENT` con
-    # `CERT_REQUIRED` en paho-mqtt. Con TLS inactivo `tls_insecure` debe ser `None`: paho-mqtt
-    # lanza `ValueError` si recibe un booleano (incluso `False`) sin contexto SSL previo.
+    """Construct an `aiomqtt.Client`, passing TLS parameters only when TLS is enabled."""
+    # `TLSParameters` delegates certificate loading to `aiomqtt`'s connection thread pool (keeping
+    # the event loop unblocked on reconnects) and configures `PROTOCOL_TLS_CLIENT` with
+    # `CERT_REQUIRED` in paho-mqtt. When TLS is disabled, `tls_insecure` must stay `None` because
+    # paho-mqtt raises `ValueError` for any boolean value without an active SSL context.
     tls_params = (
         aiomqtt.TLSParameters(
             ca_certs=str(config.ca_cert) if config.ca_cert is not None else None,
@@ -288,12 +288,12 @@ def _default_client_factory(config: MqttConfig, will: aiomqtt.Will) -> MqttClien
 
 
 class MqttBridge:
-    """Gestiona la publicación de disponibilidad, entidades y alertas hacia Mosquitto/HA.
+    """Manages availability, entity discovery, presence states, and alerts over MQTT.
 
-    La cola de salida está acotada a `max_outbound` mensajes. Si se llena (broker caído o
-    lento) se descarta el mensaje más antiguo sin bloquear a quien publica, y en cuanto la
-    cola se vacía se republica el estado completo (`_latest_state_by_topic` + discovery), de
-    modo que Home Assistant siempre converge al estado más reciente.
+    The outbound queue is bounded to `max_outbound` messages. When full (slow or unreachable
+    broker), the oldest message is dropped without blocking publishers; once the queue drains, the
+    bridge republishes the full authoritative snapshot (`_latest_state_by_topic` plus discovery) so
+    Home Assistant always converges to the latest state.
     """
 
     def __init__(
@@ -326,41 +326,41 @@ class MqttBridge:
 
     @property
     def status_topic(self) -> str:
-        """Tópico de disponibilidad LWT (`<base_topic>/status`)."""
+        """LWT availability topic (`<base_topic>/status`)."""
         return f"{self._config.base_topic}/{STATUS_SUBTOPIC}"
 
     @property
     def ha_status_topic(self) -> str:
-        """Tópico Birth Message de Home Assistant (`<discovery_prefix>/status`)."""
+        """Home Assistant birth-message topic (`<discovery_prefix>/status`)."""
         return f"{self._config.discovery_prefix}/status"
 
     @property
     def security_alert_state_topic(self) -> str:
-        """Tópico binario de alerta de seguridad (`ON`/`OFF`)."""
+        """Binary security alert state topic (`ON`/`OFF`)."""
         return f"{self._config.base_topic}/{SECURITY_ALERT_STATE_SUBTOPIC}"
 
     @property
     def security_alert_attrs_topic(self) -> str:
-        """Tópico JSON con detalles de la última alerta de seguridad."""
+        """JSON topic holding attributes of the latest security alert."""
         return f"{self._config.base_topic}/{SECURITY_ALERT_ATTRS_SUBTOPIC}"
 
     @property
     def security_alert_active(self) -> bool:
-        """Indica si el sensor de problema de seguridad está actualmente en `ON`."""
+        """Return whether the security problem sensor is currently `ON`."""
         return self._latest_state_by_topic[self.security_alert_state_topic].payload == "ON"
 
     @property
     def outbound_pending(self) -> int:
-        """Mensajes en la cola de salida pendientes de publicar."""
+        """Number of outbound messages currently queued for publication."""
         return self._outbound_queue.qsize()
 
     @property
     def dropped_since_resync(self) -> int:
-        """Mensajes descartados por cola llena desde la última resincronización completa."""
+        """Number of messages dropped due to queue overflow since the last full resync."""
         return self._dropped_since_resync
 
     def _enqueue(self, envelope: MqttEnvelope) -> None:
-        """Encola sin bloquear; con la cola llena descarta el mensaje más antiguo."""
+        """Enqueue without blocking, dropping the oldest message when the queue is full."""
         try:
             self._outbound_queue.put_nowait(envelope)
             return
@@ -370,26 +370,26 @@ class MqttBridge:
         self._outbound_queue.put_nowait(envelope)
         if self._dropped_since_resync == 0:
             logger.warning(
-                "Cola MQTT llena (%d mensajes): se descartan los más antiguos y se "
-                "republicará el estado completo al vaciarse",
+                "MQTT outbound queue full (%d messages): dropping oldest entries and "
+                "scheduling a full state resync once drained",
                 self._outbound_queue.maxsize,
             )
         self._dropped_since_resync += 1
 
     @property
     def metrics_summary_topic(self) -> str:
-        """Tópico JSON con el resumen de métricas de dispositivos en línea."""
+        """JSON topic publishing online-device metrics."""
         return f"{self._config.base_topic}/{METRICS_SUMMARY_SUBTOPIC}"
 
     @property
     def discovery_filters(self) -> tuple[str, ...]:
-        """Filtros MQTT de las configuraciones de discovery de los componentes del demonio."""
+        """MQTT topic filters covering all discovery domains used by this daemon."""
         disc = self._config.discovery_prefix
         return tuple(f"{disc}/{component}/+/config" for component in DISCOVERY_COMPONENTS)
 
     @property
     def device_state_filters(self) -> tuple[str, ...]:
-        """Filtros MQTT de los estados retenidos por dispositivo (`presence/+` e `iot/+/state`)."""
+        """MQTT topic filters covering retained device states (`presence/+` and `iot/+/state`)."""
         base = self._config.base_topic
         return (
             f"{base}/{PRESENCE_SUBTOPIC_TEMPLATE.format(slug='+')}",
@@ -397,7 +397,7 @@ class MqttBridge:
         )
 
     def _expected_retained_topics(self) -> set[str]:
-        """Tópicos retenidos que corresponden a la configuración actual de dispositivos."""
+        """Return the set of retained topics expected for the current device configuration."""
         envelopes = build_discovery_envelopes(self._config, self._devices)
         topics = {envelope.topic for envelope in envelopes}
         base = self._config.base_topic
@@ -409,15 +409,14 @@ class MqttBridge:
         return topics
 
     def _orphan_kind(self, message: MqttMessageProtocol) -> OrphanKind | None:
-        """Clasifica un mensaje retenido propio que ya no corresponde a ningún dispositivo.
+        """Classify a retained message owned by this daemon that no longer matches `config.yaml`.
 
-        Devuelve `"discovery"` para una configuración de entidad huérfana, `"state"` para un
-        estado por dispositivo huérfano y `None` en cualquier otro caso. Solo cuentan los mensajes
-        con la marca retain: el broker la pone al entregar lo retenido justo tras suscribirse y la
-        quita al reenviar publicaciones en vivo, así que las del propio demonio que vuelven por
-        estas suscripciones nunca se confunden con huérfanas. De discovery solo se retiran las
-        configuraciones que declaran el dispositivo virtual de esta instancia: las entidades de
-        otras integraciones MQTT comparten los mismos filtros y no se tocan.
+        Returns `"discovery"` for a stale entity config, `"state"` for a stale per-device state, or
+        `None` otherwise. Only messages delivered with the retain flag set are considered: brokers
+        set `retain=True` for stored messages replayed right after subscribing and clear it on live
+        echoes, preventing the daemon's own live publishes from being mistaken for orphans. Under
+        discovery topics, only payloads declaring this instance's virtual device identifier are
+        touched so entities from other MQTT integrations remain undisturbed.
         """
         if not bool(message.retain):
             return None
@@ -432,15 +431,8 @@ class MqttBridge:
             return "state"
         return None
 
-    async def publish_discovery(self, devices: Sequence[DeviceConfig] | None = None) -> None:
-        """Encola los payloads de Home Assistant Auto-Discovery con `retain=True`."""
-        if devices is not None:
-            self._devices = list(devices)
-        for envelope in build_discovery_envelopes(self._config, self._devices):
-            self._enqueue(envelope)
-
     async def publish_presence(self, transition: StateTransition) -> None:
-        """Encola cambios de presencia (`home`/`not_home` o `online`/`offline`)."""
+        """Enqueue a presence state change (`home`/`not_home` or `online`/`offline`)."""
         envelope = build_presence_envelope(self._config, transition)
         if envelope is None:
             return
@@ -448,10 +440,10 @@ class MqttBridge:
         self._enqueue(envelope)
 
     async def publish_alert(self, alert: SecurityAlert) -> None:
-        """Publica el estado `ON` y atributos JSON de una alerta de seguridad.
+        """Publish `ON` state and JSON attributes for a security alert.
 
-        Si el sensor ya estaba en `ON`, publica antes `OFF` para que Home Assistant registre un
-        flanco `off -> on` nuevo y las automatizaciones con `to: "on"` se disparen otra vez.
+        When the sensor is already `ON`, publish `OFF` first so Home Assistant observes a fresh
+        `off -> on` rising edge and retriggers `to: "on"` automations for consecutive alerts.
         """
         rearm = self.security_alert_active
         attrs_payload = json.dumps(
@@ -474,7 +466,7 @@ class MqttBridge:
         self._enqueue(state_env)
 
     async def clear_alert(self) -> None:
-        """Restablece el sensor de alerta de seguridad a `OFF` con atributos vacíos."""
+        """Reset the security alert sensor back to `OFF` with empty attributes."""
         attrs_env = MqttEnvelope(topic=self.security_alert_attrs_topic, payload="{}")
         state_env = MqttEnvelope(topic=self.security_alert_state_topic, payload="OFF")
         self._latest_state_by_topic[attrs_env.topic] = attrs_env
@@ -483,7 +475,7 @@ class MqttBridge:
         self._enqueue(state_env)
 
     async def publish_metrics(self, summary: MetricsSummary) -> None:
-        """Encola el resumen JSON de dispositivos en línea."""
+        """Enqueue the JSON summary of online devices."""
         envelope = MqttEnvelope(
             topic=self.metrics_summary_topic,
             payload=json.dumps(summary.to_dict()),
@@ -492,14 +484,14 @@ class MqttBridge:
         self._enqueue(envelope)
 
     async def connect_and_run(self, stop_event: asyncio.Event) -> None:
-        """Mantiene la conexión MQTT con LWT y backoff exponencial hasta `stop_event`."""
+        """Maintain the MQTT connection with LWT and exponential backoff until `stop_event`."""
         will = aiomqtt.Will(topic=self.status_topic, payload="offline", qos=1, retain=True)
         attempt = 0
 
         if self._config.tls_enabled and self._config.tls_insecure:
             logger.warning(
-                "MQTT TLS activo con tls_insecure=true: no se verificará el nombre del host del "
-                "certificado de %s:%d",
+                "MQTT TLS enabled with tls_insecure=true: broker certificate hostname "
+                "verification is disabled for %s:%d",
                 self._config.host,
                 self._config.port,
             )
@@ -509,16 +501,16 @@ class MqttBridge:
                 client = self._client_factory(self._config, will)
                 async with client:
                     logger.info(
-                        "Conectado al broker MQTT %s:%d%s",
+                        "Connected to MQTT broker %s:%d%s",
                         self._config.host,
                         self._config.port,
                         " (TLS)" if self._config.tls_enabled else "",
                     )
                     attempt = 0
                     await client.subscribe(self.ha_status_topic, qos=1)
-                    # Al suscribirse, el broker entrega lo retenido en estos filtros: así se
-                    # detectan las entidades y estados de dispositivos retirados de config.yaml
-                    # o que cambiaron de slug o de rol (ver `_orphan_kind`).
+                    # Subscribing triggers broker replay of retained messages matching these
+                    # filters, letting `_listener_loop` identify and clear discovery configs and
+                    # device states left behind after retiring devices or changing slugs/roles.
                     for orphan_filter in (*self.discovery_filters, *self.device_state_filters):
                         await client.subscribe(orphan_filter, qos=1)
                     self._drain_outbound_queue()
@@ -546,14 +538,14 @@ class MqttBridge:
                                 qos=1,
                                 retain=True,
                             )
-                        logger.info("Desconexión MQTT limpia completada (status=offline)")
+                        logger.info("Clean MQTT disconnect completed (status=offline)")
                         return
 
                     for completed in done:
                         exc = completed.exception()
                         if exc is not None:
                             raise exc
-                    raise aiomqtt.MqttError("Conexión MQTT cerrada inesperadamente")
+                    raise aiomqtt.MqttError("MQTT connection closed unexpectedly")
             except (aiomqtt.MqttError, OSError) as exc:
                 delay = min(
                     self._config.reconnect_initial_sec * (2**attempt),
@@ -561,7 +553,7 @@ class MqttBridge:
                 )
                 attempt += 1
                 logger.warning(
-                    "Conexión MQTT interrumpida (%s:%d): %s. Reintentando en %.2fs",
+                    "MQTT connection interrupted (%s:%d): %s. Retrying in %.2fs",
                     self._config.host,
                     self._config.port,
                     exc,
@@ -574,7 +566,7 @@ class MqttBridge:
                 return
 
     def _drain_outbound_queue(self) -> None:
-        """Vacía la cola al conectar: `_announce_online_and_discovery` publica el estado actual."""
+        """Discard stale queued envelopes on connect before republishing the full snapshot."""
         while not self._outbound_queue.empty():
             self._outbound_queue.get_nowait()
         self._dropped_since_resync = 0
@@ -592,8 +584,8 @@ class MqttBridge:
         )
 
     async def _announce_online_and_discovery(self, client: MqttClientProtocol) -> None:
-        # El orden es deliberado: primero discovery, después los estados retenidos vigentes y por
-        # último `status = online`, para que las entidades pasen a disponibles ya sincronizadas.
+        # Ordering matters: publish discovery configs first, then current retained states, and
+        # finally `status = online` so entities become available in Home Assistant already synced.
         for envelope in build_discovery_envelopes(self._config, self._devices):
             await self._publish_envelope(client, envelope)
         for state_envelope in self._latest_state_by_topic.values():
@@ -611,27 +603,29 @@ class MqttBridge:
                 dropped = self._dropped_since_resync
                 self._dropped_since_resync = 0
                 await self._announce_online_and_discovery(client)
-                logger.info("Estado MQTT resincronizado tras descartar %d mensajes", dropped)
+                logger.info("MQTT state resynchronized after dropping %d messages", dropped)
 
     async def _listener_loop(self, client: MqttClientProtocol) -> None:
         async for message in client.messages:
             topic = str(message.topic)
             if topic == self.ha_status_topic:
-                # Home Assistant publica `homeassistant/status` con retain=True; al suscribirnos
-                # el broker reenvía ese mensaje con la marca retain activa justo después de haber
-                # ejecutado `_announce_online_and_discovery` en `connect_and_run`. Solo republicamos
-                # ante publicaciones en vivo (`retain=False`), cuando HA realmente se reinicia.
+                # Home Assistant publishes `homeassistant/status` with `retain=True`, so the broker
+                # immediately replays that retained `online` message on subscribe right after
+                # `_announce_online_and_discovery` ran. Only republish on live (`retain=False`)
+                # birth messages indicating an actual Home Assistant restart.
                 if (
                     not bool(message.retain)
                     and _decode_payload(message.payload).lower() == "online"
                 ):
-                    logger.info("Birth message de Home Assistant recibido; re-publicando discovery")
+                    logger.info(
+                        "Home Assistant birth message received; republishing discovery and state"
+                    )
                     await self._announce_online_and_discovery(client)
                 continue
             orphan_kind = self._orphan_kind(message)
             if orphan_kind is not None:
-                # Un payload vacío retenido borra el mensaje del broker; si era una configuración
-                # de discovery, Home Assistant además elimina la entidad de su registro.
+                # Publishing an empty retained payload deletes the retained message on the broker;
+                # for discovery configs, Home Assistant also removes the entity from its registry.
                 logger.info(_ORPHAN_LOG_MESSAGES[orphan_kind], topic)
                 self._enqueue(MqttEnvelope(topic=topic, payload=""))
 

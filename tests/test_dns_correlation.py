@@ -1,4 +1,4 @@
-"""Pruebas unitarias e integración para correlación DNS (AdGuard Home y Pi-hole v6/v5)."""
+"""Unit and integration tests for DNS correlation (AdGuard Home and Pi-hole v6/v5)."""
 
 import asyncio
 import json
@@ -35,12 +35,12 @@ from netpresence.storage.repository import DeviceRepository
 
 
 async def _no_sweep(_ips: Sequence[str]) -> list[tuple[str, str]]:
-    """Barrido suave simulado: los tests nunca envían tráfico ARP real."""
+    """Stub soft-sweep transport so tests never transmit live ARP frames."""
     return []
 
 
 async def test_adguard_collector_parsing_auth_and_cursor_deduplication() -> None:
-    """Valida Basic Auth, parseo RFC3339Nano y cursor sin duplicados en AdGuard Home."""
+    """Validate Basic Auth, RFC3339Nano parsing, and overlap deduplication for AdGuard Home."""
     poll_num = 0
     seen_auth_headers: list[str] = []
 
@@ -72,9 +72,9 @@ async def test_adguard_collector_parsing_auth_and_cursor_deduplication() -> None
                 },
             )
 
-        # La segunda consulta devuelve entradas solapadas: repite un registro ya procesado en el
-        # mismo instante, añade otro distinto con idéntica marca temporal y suma uno posterior,
-        # ejercitando tanto el avance del cursor como el desempate en el borde temporal.
+        # Second poll returns an overlapping window: repeats an entry already seen at the cursor
+        # timestamp, adds a distinct query at that exact same timestamp, and adds a newer entry—
+        # exercising both cursor advancement and same-timestamp tie-breaking.
         return httpx.Response(
             200,
             json={
@@ -125,7 +125,7 @@ async def test_adguard_collector_parsing_auth_and_cursor_deduplication() -> None
 
 
 async def test_pihole_v6_session_auth_reauth_on_401_and_query_parsing() -> None:
-    """Valida autenticación /api/auth, re-autenticación ante 401 y parseo de Pi-hole v6."""
+    """Validate `/api/auth` session login, HTTP 401 re-authentication, and Pi-hole v6 parsing."""
     auth_calls = 0
     query_calls = 0
 
@@ -176,8 +176,8 @@ async def test_pihole_v6_session_auth_reauth_on_401_and_query_parsing() -> None:
         assert first[0].blocked is True
         assert auth_calls == 1
 
-        # En el segundo ciclo el servidor invalida sid-1 con HTTP 401; el colector descarta la
-        # sesión en caché, solicita sid-2 mediante `/api/auth` y completa la lectura en ese ciclo.
+        # On the second poll the server expires `sid-1` with HTTP 401; the collector invalidates
+        # its cached SID, obtains `sid-2` via `/api/auth`, and completes the read in the same cycle.
         second = await collector.poll_once()
         assert len(second) == 1
         assert second[0].domain == "host3.iot.example.com"
@@ -186,7 +186,7 @@ async def test_pihole_v6_session_auth_reauth_on_401_and_query_parsing() -> None:
 
 
 async def test_pihole_v5_legacy_api_parsing() -> None:
-    """Valida consulta y parseo matricial de Pi-hole v5 (/admin/api.php)."""
+    """Validate querying and parsing Pi-hole v5's tabular `/admin/api.php` response."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/admin/api.php"
@@ -223,10 +223,10 @@ async def test_pihole_v5_legacy_api_parsing() -> None:
 
 
 def test_classify_suspicious_domain_precision() -> None:
-    """Valida detección de sufijos, túneles DNS y DGA sin falsos positivos en CDNs."""
+    """Verify suffix, tunnel-length, and DGA heuristics without false positives on CDN hosts."""
     suffixes = DnsConfig().suspicious_suffixes
 
-    # Dominios legítimos / CDN deben pasar limpios.
+    # Legitimate cloud and CDN hostnames must remain unclassified.
     for benign in (
         "pool.ntp.org",
         "firmware-update-production.vendor.com",
@@ -255,7 +255,7 @@ def test_classify_suspicious_domain_precision() -> None:
 async def test_iot_dns_correlation_learning_window_drift_and_critical_exfil(
     tmp_path: Path,
 ) -> None:
-    """Valida aprendizaje 24h en SQLite, alerta WARNING por deriva y CRITICAL por exfiltración."""
+    """Verify 24 h SQLite baseline learning, post-learning WARNING drift, and CRITICAL exfil."""
     telegram_sent: list[dict[str, Any]] = []
 
     def tg_handler(request: httpx.Request) -> httpx.Response:
@@ -269,7 +269,7 @@ async def test_iot_dns_correlation_learning_window_drift_and_critical_exfil(
             DeviceConfig(
                 mac="aa:bb:cc:dd:ee:20",
                 slug="cam_living",
-                name="Cámara Sala",
+                name="Living Room Camera",
                 role="iot",
             )
         ],
@@ -290,9 +290,9 @@ async def test_iot_dns_correlation_learning_window_drift_and_critical_exfil(
         )
         await monitor.initialize()
 
-        # Durante el aprendizaje los dominios benignos del IoT pasan a su línea base. Se ignoran
-        # las consultas de IPs que no son IoT (el celular en .50) y los sufijos internos como
-        # `.local`. Un dominio sospechoso alerta como CRITICAL aunque siga en aprendizaje.
+        # During learning, benign IoT domains populate the baseline. Queries from non-IoT IPs
+        # (`.50`) and ignored local suffixes (`.local`) are skipped. A suspicious domain emits
+        # `CRITICAL` immediately even during the learning period.
         batch1 = [
             DnsQueryEntry(timestamp=10_000.0, client_ip="192.168.1.50", domain="youtube.com"),
             DnsQueryEntry(timestamp=10_001.0, client_ip="192.168.1.60", domain="printer.local"),
@@ -315,13 +315,13 @@ async def test_iot_dns_correlation_learning_window_drift_and_critical_exfil(
         await notifier.flush()
         assert len(telegram_sent) == 1
 
-        # El dominio sospechoso no entra en la línea base: si lo hiciera, dejaría de alertar.
+        # Suspicious domains must never enter the baseline, otherwise repeat queries would go quiet.
         started_at, baseline_domains = await repo.get_iot_dns_baseline("aa:bb:cc:dd:ee:20")
         assert started_at is not None
         assert baseline_domains == {"pool.ntp.org", "mqtt.tuyaus.com"}
 
-        # Pasadas 25 h (learning_period_hours=24): un dominio aprendido no alerta y uno nuevo
-        # emite un único WARNING aunque aparezca dos veces en el mismo lote.
+        # After 25 h (`learning_period_hours=24`): learned domains remain silent while an unseen
+        # domain emits a single `WARNING` even if queried twice in the same batch.
         after_learning = 10_002.0 + (25 * 3600.0)
         batch2 = [
             DnsQueryEntry(
@@ -346,14 +346,14 @@ async def test_iot_dns_correlation_learning_window_drift_and_critical_exfil(
         assert alerts2[0].severity == "WARNING"
         assert alerts2[0].details["reason"] == "new_domain"
         assert alerts2[0].details["domain"] == "analytics.unknown-vendor.io"
-        # Un WARNING no va a Telegram: esta configuración no tiene `notify_event_types`.
+        # `WARNING` alerts skip Telegram when `notify_event_types` is empty.
         await notifier.flush()
         assert len(telegram_sent) == 1
 
 
 @dataclass(frozen=True, slots=True)
 class _DnsFakeMsg:
-    """Mensaje MQTT mínimo compatible con el iterador entrante de `MqttBridge`."""
+    """Minimal incoming MQTT message double compatible with `MqttBridge`."""
 
     topic: str
     payload: bytes | str
@@ -361,7 +361,7 @@ class _DnsFakeMsg:
 
 
 class _DnsTestMqttClient:
-    """Doble MQTT con colas de sincronización para pruebas integrales sin esperas arbitrarias."""
+    """MQTT client double with event queues for deterministic end-to-end assertions."""
 
     def __init__(self, will: aiomqtt.Will) -> None:
         self.will = will
@@ -408,7 +408,7 @@ class _DnsTestMqttClient:
 
 @pytest.fixture
 def dns_daemon_config_file(tmp_path: Path) -> Path:
-    """Genera configuración YAML con correlación DNS habilitada para prueba integral del demonio."""
+    """Create a temporary YAML configuration with DNS correlation enabled for daemon E2E tests."""
     cfg_path = tmp_path / "dns_daemon.yaml"
     db_path = tmp_path / "dns_daemon.db"
     cfg_path.write_text(
@@ -434,7 +434,7 @@ def dns_daemon_config_file(tmp_path: Path) -> Path:
                 "devices:",
                 "  - mac: 'aa:bb:cc:dd:ee:20'",
                 "    slug: 'cam_living'",
-                "    name: 'Cámara Sala'",
+                "    name: 'Living Room Camera'",
                 "    role: 'iot'",
             ]
         ),
@@ -444,7 +444,7 @@ def dns_daemon_config_file(tmp_path: Path) -> Path:
 
 
 async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Path) -> None:
-    """Verifica el flujo completo: ARP activa un IoT, AdGuard correlaciona y dispara alertas."""
+    """Verify full daemon flow: ARP activates an IoT host, AdGuard correlates, alerts fire."""
     mqtt_clients: asyncio.Queue[_DnsTestMqttClient] = asyncio.Queue()
     sniffer_cbs: list[Callable[[Any], None]] = []
     telegram_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -480,9 +480,9 @@ async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Pat
     ) -> SnifferBackendProtocol:
         return _FakeSniffer(on_packet, on_started)
 
-    # En el primer arranque con la base vacía se registra la cámara vía ARP. Durante el segundo
-    # arranque se restaura su IP desde SQLite y llega una consulta DNS nueva (posterior al cursor
-    # persistido del primer arranque), que se correlaciona con ella y dispara MQTT + Telegram.
+    # First run starts from an empty DB and learns the camera's IP via ARP. The second run
+    # hydrates that IP from SQLite before the initial DNS poll, correlating a fresh query past the
+    # persisted cursor and dispatching alerts to both MQTT and Telegram.
     base_time = datetime.now(UTC).timestamp()
     query_ts = [base_time]
 
@@ -509,9 +509,9 @@ async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Pat
     async def noop_probe(_ip: str, _mac: str) -> bool:
         return False
 
-    # Primer arranque con la base de datos vacía: el ARP inyectado registra la cámara como
-    # `online` con la IP 192.168.1.60 en SQLite. El collector DNS consulta AdGuard nada más
-    # arrancar, normalmente antes de conocer esa IP, así que este arranque no comprueba la alerta.
+    # First boot with an empty database: the injected ARP brings the camera `online` with
+    # `192.168.1.60` in SQLite. Because the initial DNS poll runs right at startup (usually before
+    # ARP arrives), this boot only establishes the persisted device IP.
     stop_event = asyncio.Event()
     daemon_task = asyncio.create_task(
         run_daemon(
@@ -539,13 +539,13 @@ async def test_run_daemon_dns_correlation_end_to_end(dns_daemon_config_file: Pat
         if topic == "netpresence/iot/cam_living/state" and payload == "online":
             break
 
-    # Segundo arranque: la cámara se restaura desde SQLite con su IP, así que la primera consulta
-    # a AdGuard ya se correlaciona con ella. Reiniciar es más rápido y determinista que esperar al
-    # siguiente sondeo (poll_interval_sec=5), y además ejercita la parada limpia del demonio.
+    # Second boot: the camera IP is already hydrated from SQLite when the first AdGuard poll runs.
+    # Restarting is faster and more deterministic than waiting out `poll_interval_sec=5`, while
+    # also exercising cursor persistence across clean shutdowns.
     stop_event.set()
     await asyncio.wait_for(daemon_task, timeout=1.0)
 
-    # Nueva consulta 1 s después: supera el cursor persistido en el primer arranque.
+    # Fresh query 1 s later advances past the cursor persisted during the first run.
     query_ts[0] = base_time + 1.0
     stop_event2 = asyncio.Event()
     daemon_task2 = asyncio.create_task(
@@ -582,10 +582,10 @@ async def test_pihole_v5_password_never_reaches_logs(
     caplog: pytest.LogCaptureFixture,
     restore_http_loggers: None,
 ) -> None:
-    """La contraseña de Pi-hole v5 viaja en la URL (`auth=`) y nunca debe llegar a los logs.
+    """Verify Pi-hole v5's `auth=` query password never leaks into logs on HTTP or network errors.
 
-    Se ejercitan los dos caminos que podrían filtrarla: una respuesta HTTP 500 y un fallo de
-    transporte cuya excepción incluye la URL completa, tanto literal como codificada para URL.
+    Exercises both failure paths that could expose the URL: an HTTP 500 status response and a
+    transport exception embedding the full request URL with percent-encoded credentials.
     """
     configure_logging("DEBUG")
     caplog.set_level(logging.DEBUG)
@@ -598,7 +598,7 @@ async def test_pihole_v5_password_never_reaches_logs(
         calls += 1
         if calls == 1:
             return httpx.Response(500, text="Internal Server Error")
-        # Fallo de transporte cuya excepción incluye la URL completa con la contraseña codificada.
+        # Transport error whose message includes the full URL with the encoded password.
         raise httpx.ConnectError(f"connection failed for {request.url}", request=request)
 
     async with DnsLogCollector(
@@ -621,7 +621,7 @@ async def test_pihole_v5_password_never_reaches_logs(
 
 
 async def test_dns_collector_cold_start_ignores_stale_history_and_persists_cursor() -> None:
-    """En arranque en frío ignora consultas previas a `poll_interval_sec` y persiste el cursor."""
+    """Ignore queries older than `poll_interval_sec` on cold start and persist cursor state."""
     now = 1_700_000_500.0
     saved_cursors: list[float] = []
 
@@ -662,8 +662,8 @@ async def test_dns_collector_cold_start_ignores_stale_history_and_persists_curso
         assert [entry.domain for entry in fresh] == ["recent.vendor.com"]
         assert saved_cursors == [now - 10.0]
 
-    # Al reiniciar inmediatamente con el cursor y las firmas guardadas, la consulta ya procesada
-    # en ese mismo instante no se reproduce.
+    # Restarting immediately with the persisted cursor and boundary signatures skips the already
+    # processed query at that exact timestamp.
     async with DnsLogCollector(
         cfg,
         transport=httpx.MockTransport(handler),
@@ -675,7 +675,7 @@ async def test_dns_collector_cold_start_ignores_stale_history_and_persists_curso
 
 
 async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: Path) -> None:
-    """Una ráfaga de dominios benignos inéditos genera una sola alerta agrupada con cooldown."""
+    """Coalesce a burst of unseen benign domains into one cooldown-gated `WARNING` alert."""
     config = AppConfig(
         dns=DnsConfig(enabled=True, learning_period_hours=1.0),
         devices=[
@@ -697,7 +697,7 @@ async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: 
         )
         await monitor.initialize()
 
-        # Aprendizaje inicial.
+        # Initial learning query seeds the baseline timestamp.
         assert (
             await monitor.inspect_dns_queries(
                 [DnsQueryEntry(timestamp=1000.0, client_ip="192.168.1.60", domain="ntp.org")]
@@ -705,7 +705,7 @@ async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: 
             == []
         )
 
-        # Tras vencer `learning_period_hours`, 3 dominios nuevos en un mismo lote se agrupan en 1.
+        # Past `learning_period_hours`, 3 unseen domains in one batch coalesce into 1 alert.
         after = 1000.0 + 3700.0
         alerts = await monitor.inspect_dns_queries(
             [
@@ -727,7 +727,7 @@ async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: 
             "cdn3.tv.example",
         ]
 
-        # Dentro del cooldown otro dominio benigno se incorpora a la línea base sin generar ruido.
+        # Another unseen benign domain inside the cooldown still joins the baseline silently.
         suppressed = await monitor.inspect_dns_queries(
             [
                 DnsQueryEntry(
@@ -741,7 +741,7 @@ async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: 
         _started, known = await repo.get_iot_dns_baseline("aa:bb:cc:dd:ee:20")
         assert {"cdn1.tv.example", "cdn2.tv.example", "cdn3.tv.example", "cdn4.tv.example"} <= known
 
-        # Pasado el cooldown vuelve a alertar ante otro dominio inédito.
+        # Once the cooldown expires, a fresh unseen domain raises a new `WARNING`.
         resumed = await monitor.inspect_dns_queries(
             [
                 DnsQueryEntry(
@@ -753,3 +753,58 @@ async def test_dns_new_domain_alerts_are_grouped_and_cooldown_bounded(tmp_path: 
         )
         assert len(resumed) == 1
         assert resumed[0].details["domain"] == "cdn5.tv.example"
+
+
+async def test_dns_alert_cooldowns_use_monotonic_clock_and_are_pruned() -> None:
+    """Stamp DNS batches with monotonic time so `prune_stale_state` evicts expired DNS cooldowns."""
+    wall_now = 1_798_000_000.0
+    mono_now = 200.0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "queries": [
+                    {
+                        "time": wall_now,
+                        "type": "A",
+                        "domain": "c2.exfil.onion",
+                        "client": {"ip": "192.168.1.60"},
+                        "status": "FORWARDED",
+                    }
+                ]
+            },
+        )
+
+    config = AppConfig(
+        dns=DnsConfig(enabled=True, provider="pihole", poll_interval_sec=60),
+        devices=[
+            DeviceConfig(mac="aa:bb:cc:dd:ee:20", slug="cam_living", name="Camera", role="iot")
+        ],
+    )
+    targets = [IotScanTarget(mac="aa:bb:cc:dd:ee:20", ip="192.168.1.60", slug="cam_living")]
+    monitor = SecurityMonitor(
+        config,
+        iot_targets_provider=lambda: targets,
+        alert_cooldown_sec=60.0,
+        clock=lambda: wall_now,
+        monotonic_clock=lambda: mono_now,
+    )
+
+    async with DnsLogCollector(
+        config.dns,
+        on_queries=monitor.inspect_dns_queries,
+        transport=httpx.MockTransport(handler),
+        initial_cursor_ts=0.0,
+        clock=lambda: wall_now,
+        monotonic_clock=lambda: mono_now,
+    ) as collector:
+        entries = await collector.poll_once()
+        assert len(entries) == 1
+        assert entries[0].monotonic_ts == mono_now
+
+    assert ("DNS_ANOMALY", "aa:bb:cc:dd:ee:20:c2.exfil.onion") in monitor._last_alert_at
+    # Advancing the monotonic clock past `alert_cooldown_sec` evicts the DNS entry cleanly even
+    # though `entry.timestamp` is a billion-scale Unix epoch.
+    monitor.prune_stale_state(mono_now + 61.0)
+    assert monitor._last_alert_at == {}

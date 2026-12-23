@@ -1,58 +1,61 @@
 # NetPresence Sentinel
 
-Demonio *local-first* para Linux que detecta la presencia de personas en la red doméstica y vigila
-la seguridad de los dispositivos IoT, integrado con Home Assistant mediante MQTT Auto-Discovery.
+Local-first Linux daemon that detects household presence on your LAN and monitors IoT device
+security, integrated with Home Assistant via MQTT Auto-Discovery.
 
-English documentation: [docs/user-guide.md](docs/user-guide.md)
+Versión en español: [README.es.md](README.es.md) | [docs/guia-de-uso.md](docs/guia-de-uso.md)
 
-## Características
+## Features
 
-- **Presencia sin falsos positivos.** Máquina de estados `HOME -> GRACE -> AWAY` con histéresis y
-  sondeo activo dirigido para despertar teléfonos en modo de ahorro de energía (*Doze*).
-- **Captura pasiva y descubrimiento.** Escucha ARP, DHCP y mDNS con un filtro BPF y realiza un
-  barrido ARP suave y limitado de la subred para descubrir equipos silenciosos.
-- **Vigilancia de seguridad.** Dispositivos desconocidos (con fabricante y detección de MAC
-  aleatoria), suplantación ARP del gateway y de cualquier equipo con IP fija, choques de IP, ARP
-  con MAC incoherente, ráfagas ARP, deriva de puertos e indisponibilidad de dispositivos IoT.
-- **Correlación DNS opcional** con AdGuard Home o Pi-hole para detectar dominios anómalos.
-- **Home Assistant.** Entidades creadas automáticamente, disponibilidad mediante LWT y un sensor
-  de problema de seguridad con los detalles de cada alerta.
-- **Alertas fuera de banda** por Telegram para eventos críticos y los tipos que elijas.
-- **Preparado para producción.** SQLite en modo WAL, reconexión con *backoff*, *healthcheck*,
-  contenedor de solo lectura sin root y unidad systemd endurecida.
+- **False-positive-free presence.** `HOME -> GRACE -> AWAY` state machine with hysteresis and
+  targeted active probing to wake phones sleeping in Wi-Fi power-saving (*Doze*) mode.
+- **Passive capture and discovery.** Listens to ARP, DHCP, and mDNS through a kernel BPF filter
+  and runs a gentle, rate-limited ARP subnet sweep to discover silent hosts.
+- **Defensive security monitoring.** Detects unknown devices (with offline OUI vendor lookup and
+  randomized-MAC detection), ARP spoofing against the gateway and any static-IP device, live IP
+  conflicts, ARP/Ethernet MAC mismatches, ARP storms, IoT TCP port drift, and IoT offline events.
+- **Optional DNS correlation** with AdGuard Home or Pi-hole (v5 and v6) to flag anomalous domains
+  and tunneling or DGA activity from IoT devices.
+- **Home Assistant integration.** Auto-discovered entities, LWT availability, and a security
+  problem binary sensor carrying structured alert details.
+- **Out-of-band alerts** via Telegram for `CRITICAL` alerts and any additional event types you
+  choose.
+- **Production ready.** WAL-mode SQLite storage, exponential-backoff reconnects, Docker
+  `HEALTHCHECK` and systemd `sd_notify` watchdog, read-only non-root container, and hardened
+  systemd unit.
 
-## Requisitos
+## Requirements
 
-- Host Linux conectado a la misma red local (Wi-Fi o Ethernet) que los dispositivos a vigilar.
-- Capacidades `CAP_NET_RAW` y `CAP_NET_ADMIN` (el demonio nunca se ejecuta como root).
-- Docker con Compose, o Python 3.12 o superior con `libpcap`.
-- Un broker MQTT (por ejemplo Mosquitto) y Home Assistant con la integración MQTT.
+- Linux host attached to the same local network (Wi-Fi or Ethernet) as the monitored devices.
+- Linux capabilities `CAP_NET_RAW` and `CAP_NET_ADMIN` (the daemon never runs as root).
+- Docker with Compose, or Python 3.12+ with `libpcap`.
+- An MQTT broker (for example Mosquitto) and Home Assistant with the MQTT integration.
 
-## Inicio rápido con Docker Compose
+## Quick start with Docker Compose
 
 ```bash
 git clone https://github.com/kahz12/NetPresence-Sentinel.git netpresence-sentinel
 cd netpresence-sentinel
-cp config.example.yaml config.yaml        # editar network, mqtt y devices
+cp config.example.yaml config.yaml        # edit network, mqtt, and devices
 docker compose -f deploy/docker-compose.yml run --rm netpresence-sentinel \
     netpresence --config /app/config.yaml --check-config
 docker compose -f deploy/docker-compose.yml up -d --build
 docker logs -f netpresence-sentinel
 ```
 
-El contenedor se ejecuta con el UID 1000: `config.yaml` debe ser legible y `data/` escribible
-para ese usuario. La guía de uso explica cada paso, la instalación con systemd y la configuración
-completa.
+The container runs as UID 1000: `config.yaml` must be readable and `data/` writable by that UID.
+The user guide walks through every step, native systemd installation, and all configuration keys.
 
-## Documentación
+## Documentation
 
-| Documento | Contenido |
+| Document | Contents |
 | :--- | :--- |
-| [docs/guia-de-uso.md](docs/guia-de-uso.md) | Guía de uso completa en español |
 | [docs/user-guide.md](docs/user-guide.md) | Complete user guide in English |
-| [config.example.yaml](config.example.yaml) | Plantilla de configuración comentada |
+| [docs/guia-de-uso.md](docs/guia-de-uso.md) | Guía de uso completa en español |
+| [README.es.md](README.es.md) | README en español |
+| [config.example.yaml](config.example.yaml) | Commented configuration template |
 
-## Desarrollo
+## Development
 
 ```bash
 python3 -m venv .venv
@@ -62,12 +65,12 @@ python3 -m venv .venv
 .venv/bin/mypy
 ```
 
-Las pruebas no necesitan privilegios ni generan tráfico de red: la captura, el sondeo, MQTT y
-las APIs HTTP se sustituyen por dobles de prueba.
+The test suite requires no elevated privileges and emits no live network traffic: packet capture,
+probing, MQTT, and HTTP APIs are isolated behind test doubles.
 
-## Seguridad
+## Security
 
-- `config.yaml` contiene credenciales: está excluido de git y de la imagen Docker.
-- Los tokens y contraseñas nunca se escriben en los registros.
-- El demonio genera tráfico propio en la LAN: ARP y mDNS, sondeos TCP diarios a los puertos
-  configurados de los dispositivos IoT y, si se activan, consultas a la API DNS y a Telegram.
+- `config.yaml` contains credentials and is excluded from Git and the Docker build context.
+- Bot tokens and passwords are never written to logs or validation error output.
+- The daemon generates local LAN traffic of its own: ARP and mDNS probes, periodic TCP checks
+  against configured IoT ports, and (when enabled) HTTP calls to your DNS server and Telegram.

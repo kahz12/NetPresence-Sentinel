@@ -1,1 +1,1 @@
-"""Núcleo de lógica de negocio: máquina de estados de presencia y reglas de seguridad."""
+"""Core domain logic: presence finite-state machine and L2/L3/DNS security rules."""

@@ -1,4 +1,4 @@
-"""Pruebas de resiliencia 24/7: cortes de energía, reinicios de Mosquitto y despliegue seguro."""
+"""24/7 resilience tests: power outages, broker restarts, link flaps, and deployment hardening."""
 
 import asyncio
 import configparser
@@ -36,13 +36,13 @@ from netpresence.storage.repository import DeviceRepository
 
 
 async def _no_sweep(_ips: Sequence[str]) -> list[tuple[str, str]]:
-    """Barrido suave simulado: los tests nunca envían tráfico ARP real."""
+    """Stub soft-sweep transport so tests never transmit live ARP frames."""
     return []
 
 
 @dataclass(frozen=True, slots=True)
 class _FakeMsg:
-    """Mensaje MQTT simulado para inyectar entradas en el iterador del cliente de prueba."""
+    """Incoming MQTT message double for the resilience test client."""
 
     topic: str
     payload: bytes | str
@@ -50,7 +50,7 @@ class _FakeMsg:
 
 
 class _ResilienceMqttClient:
-    """Cliente MQTT simulado para validar múltiples caídas de Mosquitto y cold boots."""
+    """Simulated MQTT client for verifying repeated Mosquitto restarts and cold boots."""
 
     def __init__(self, will: aiomqtt.Will, *, fail_connect: bool = False) -> None:
         self.will = will
@@ -62,7 +62,7 @@ class _ResilienceMqttClient:
 
     async def __aenter__(self) -> Self:
         if self.fail_connect:
-            raise aiomqtt.MqttError("Mosquitto reiniciando")
+            raise aiomqtt.MqttError("Mosquitto restarting")
         return self
 
     async def __aexit__(
@@ -105,7 +105,7 @@ class _ResilienceMqttClient:
 
 
 class _FlappingSnifferBackend:
-    """Backend Scapy simulado capaz de emular caídas de enlace (interface flap)."""
+    """Simulated Scapy backend capable of emulating physical interface flaps."""
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class _FlappingSnifferBackend:
         self.running = False
 
     def drop_link(self) -> None:
-        """Simula cierre del socket raw por caída del enlace físico."""
+        """Simulate raw socket closure caused by an interface going down."""
         self.running = False
 
     def inject(self, packet: Any) -> None:
@@ -139,7 +139,7 @@ class _FlappingSnifferBackend:
 
 @pytest.fixture
 def powercut_config_file(tmp_path: Path) -> Path:
-    """Genera configuración temporal persistente para pruebas de corte de energía."""
+    """Create a persistent temporary config for power-outage recovery tests."""
     config_file = tmp_path / "powercut.yaml"
     db_file = tmp_path / "powercut.db"
     config_file.write_text(
@@ -167,11 +167,11 @@ def powercut_config_file(tmp_path: Path) -> Path:
                 "devices:",
                 "  - mac: 'aa:bb:cc:dd:ee:10'",
                 "    slug: 'phone_primary'",
-                "    name: 'Teléfono Principal'",
+                "    name: 'Primary Phone'",
                 "    role: 'person'",
                 "  - mac: 'aa:bb:cc:dd:ee:20'",
                 "    slug: 'cam_living'",
-                "    name: 'Cámara Sala'",
+                "    name: 'Living Room Camera'",
                 "    role: 'iot'",
             ]
         ),
@@ -184,8 +184,8 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
     powercut_config_file: Path,
     tmp_path: Path,
 ) -> None:
-    """Valida recuperación tras corte eléctrico y broker vacío sin duplicar alertas."""
-    # Primer arranque, antes del corte de luz.
+    """Verify recovery after a power cut against a cold-booted broker without duplicate alerts."""
+    # First run, prior to the power outage.
     run1_clients: asyncio.Queue[_ResilienceMqttClient] = asyncio.Queue()
     run1_sniffers: list[_FlappingSnifferBackend] = []
 
@@ -220,7 +220,7 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
     client1 = await asyncio.wait_for(run1_clients.get(), timeout=1.0)
     await asyncio.wait_for(client1.online_published.get(), timeout=1.0)
 
-    # El teléfono llega a casa y se conecta un invitado; la cámara sigue AWAY.
+    # Phone arrives home and an unknown guest joins; camera stays `AWAY`.
     run1_sniffers[0].inject(
         Ether(src="aa:bb:cc:dd:ee:10", dst="ff:ff:ff:ff:ff:ff")
         / ARP(op=1, hwsrc="aa:bb:cc:dd:ee:10", psrc="192.168.1.50", pdst="192.168.1.1")
@@ -242,8 +242,8 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
     stop1.set()
     await asyncio.wait_for(task1, timeout=1.0)
 
-    # Simula el tiempo sin luz envejeciendo el last_seen del teléfono directamente en SQLite: al
-    # volver, su último paquete queda muy por detrás de inactivity_threshold_sec.
+    # Simulate downtime by aging the phone's `last_seen` directly in SQLite so that on restart its
+    # last activity lies far beyond `inactivity_threshold_sec`.
     async with aiosqlite.connect(tmp_path / "powercut.db") as conn:
         await conn.execute(
             "UPDATE devices SET last_seen = 100.0 WHERE mac = ?",
@@ -251,8 +251,8 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
         )
         await conn.commit()
 
-    # Vuelve la luz: el demonio arranca con un Mosquitto recién iniciado, sin mensajes retenidos,
-    # y con el prober activo.
+    # Power returns: the daemon starts against a cold Mosquitto broker with no retained messages
+    # and with active probing enabled.
     run2_clients: asyncio.Queue[_ResilienceMqttClient] = asyncio.Queue()
     run2_sniffers: list[_FlappingSnifferBackend] = []
     probed_after_boot: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
@@ -290,19 +290,19 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
     client2 = await asyncio.wait_for(run2_clients.get(), timeout=1.0)
     await asyncio.wait_for(client2.online_published.get(), timeout=1.0)
 
-    # El broker vacío recibe el estado restaurado de todos los dispositivos configurados. El
-    # teléfono sigue `home`: se restaura en GRACE, que Home Assistant no distingue de HOME.
+    # The empty broker receives hydrated state for every configured device. The phone remains
+    # `home` because it restores into `GRACE`, which Home Assistant treats as present.
     published_map = {topic: payload for topic, payload, _qos, _retain in client2.published}
     assert published_map["netpresence/presence/phone_primary"] == "home"
     assert published_map["netpresence/iot/cam_living/state"] == "offline"
     assert published_map["netpresence/security/alert/state"] == "OFF"
     assert published_map["netpresence/status"] == "online"
 
-    # Al estar en GRACE, el prober sondea al teléfono en cuanto arranca para confirmar si sigue.
+    # Because the phone restored into `GRACE`, the prober immediately probes it to confirm presence.
     probed_ip, probed_mac = await asyncio.wait_for(probed_after_boot.get(), timeout=1.0)
     assert (probed_ip, probed_mac) == ("192.168.1.50", "aa:bb:cc:dd:ee:10")
 
-    # El invitado ya quedó registrado en SQLite antes del corte: reaparecer no repite NEW_DEVICE.
+    # The guest MAC was persisted before the outage, so seeing it again does not emit `NEW_DEVICE`.
     run2_sniffers[0].inject(
         Ether(src="02:11:22:33:44:55", dst="ff:ff:ff:ff:ff:ff")
         / ARP(op=1, hwsrc="02:11:22:33:44:55", psrc="192.168.1.90", pdst="192.168.1.1")
@@ -318,20 +318,20 @@ async def test_power_cut_recovery_and_mosquitto_cold_boot_resync(
 
 
 async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
-    """Valida reconexión tras 3 reinicios consecutivos de Mosquitto sin perder estado."""
+    """Survive 3 consecutive Mosquitto restarts under live updates without losing latest state."""
     created: asyncio.Queue[_ResilienceMqttClient] = asyncio.Queue()
     attempt = 0
 
     def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
         nonlocal attempt
         attempt += 1
-        # Los intentos de conexión 2 y 4 fallan, como si Mosquitto aún estuviera reiniciando.
+        # Attempts 2 and 4 fail as though Mosquitto is still coming back up.
         client = _ResilienceMqttClient(will, fail_connect=attempt in {2, 4})
         created.put_nowait(client)
         return client
 
     devices = [
-        DeviceConfig(mac="aa:bb:cc:dd:ee:10", slug="phone_primary", name="Teléfono", role="person")
+        DeviceConfig(mac="aa:bb:cc:dd:ee:10", slug="phone_primary", name="Phone", role="person")
     ]
     bridge = MqttBridge(
         MqttConfig(reconnect_initial_sec=0.01, reconnect_max_sec=0.02),
@@ -341,7 +341,7 @@ async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
     stop_event = asyncio.Event()
     runner = asyncio.create_task(bridge.connect_and_run(stop_event))
 
-    # Sesión 1: conecta correctamente y cae Mosquitto antes de publicarse la transición a HOME.
+    # Session 1 connects cleanly, then drops right before the phone transitions to `HOME`.
     session1 = await asyncio.wait_for(created.get(), timeout=1.0)
     await asyncio.wait_for(session1.online_published.get(), timeout=1.0)
     session1.crash_broker()
@@ -357,8 +357,8 @@ async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
         )
     )
 
-    # El intento 2 falla durante el reinicio del broker; el intento 3 reconecta y resincroniza
-    # el estado `home` retenido en `_latest_state_by_topic`.
+    # Attempt 2 fails during broker restart; attempt 3 reconnects and resyncs `home` from
+    # `_latest_state_by_topic`.
     failed_attempt2 = await asyncio.wait_for(created.get(), timeout=1.0)
     assert failed_attempt2.fail_connect is True
     session2 = await asyncio.wait_for(created.get(), timeout=1.0)
@@ -366,8 +366,7 @@ async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
     session2_map = {topic: payload for topic, payload, _qos, _retain in session2.published}
     assert session2_map["netpresence/presence/phone_primary"] == "home"
 
-    # La sesión 2 cae de nuevo y, mientras el broker no está disponible, el teléfono pasa a AWAY y
-    # se registra una alerta de seguridad.
+    # Session 2 drops while the phone moves to `AWAY` and a security alert fires offline.
     session2.crash_broker()
     await bridge.publish_presence(
         StateTransition(
@@ -390,7 +389,7 @@ async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
         )
     )
 
-    # El intento 4 falla y el intento 5 reconecta sincronizando `not_home` y la alerta `ON`.
+    # Attempt 4 fails and attempt 5 reconnects, publishing both `not_home` and alert `ON`.
     failed_attempt4 = await asyncio.wait_for(created.get(), timeout=1.0)
     assert failed_attempt4.fail_connect is True
     session3 = await asyncio.wait_for(created.get(), timeout=1.0)
@@ -408,7 +407,7 @@ async def test_mosquitto_multiple_restarts_under_live_traffic() -> None:
 
 
 async def test_sniffer_interface_flap_auto_recovery() -> None:
-    """Valida que PacketSniffer.supervise recupere la captura BPF tras una caída del enlace."""
+    """Verify `PacketSniffer.supervise` restarts BPF capture with backoff after a link flap."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue(maxsize=128)
     created: asyncio.Queue[_FlappingSnifferBackend] = asyncio.Queue()
     attempt = 0
@@ -420,7 +419,7 @@ async def test_sniffer_interface_flap_auto_recovery() -> None:
     ) -> SnifferBackendProtocol:
         nonlocal attempt
         attempt += 1
-        # Intento 2 simula interfaz aún caída; intento 3 ya está arriba.
+        # Attempt 2 emulates an interface still down; attempt 3 recovers cleanly.
         backend = _FlappingSnifferBackend(on_packet, on_started, fail_start=(attempt == 2))
         created.put_nowait(backend)
         return backend
@@ -439,8 +438,8 @@ async def test_sniffer_interface_flap_auto_recovery() -> None:
     stop_event = asyncio.Event()
     supervisor = asyncio.create_task(sniffer.supervise(stop_event))
 
-    # Simula un corte físico del enlace: el backend de Scapy marca `running = False` y el
-    # supervisor debe detectar la caída y reabrir la captura con backoff exponencial.
+    # Simulate physical link loss: Scapy sets `running = False`, prompting the supervisor to retry
+    # capture with exponential backoff until the interface comes back.
     first.drop_link()
 
     failed_second = await asyncio.wait_for(created.get(), timeout=1.0)
@@ -461,7 +460,7 @@ async def test_sniffer_interface_flap_auto_recovery() -> None:
 
 
 async def test_events_log_retention_pruning_and_security_window_cleanup(tmp_path: Path) -> None:
-    """Valida poda por retención en events_log y limpieza de ventanas expiradas en memoria."""
+    """Verify `events_log` retention pruning and in-memory security window eviction."""
     now = 10_000_000.0
     old_ts = now - (40 * 86_400.0)
     recent_ts = now - (1 * 86_400.0)
@@ -513,12 +512,12 @@ def _untrusted_retention_config(db_path: Path) -> AppConfig:
     return AppConfig(
         network=NetworkConfig(gateway_ip="192.168.1.1", gateway_mac=_GATEWAY),
         storage=StorageConfig(db_path=db_path, untrusted_retention_days=7),
-        devices=[DeviceConfig(mac=_PHONE, slug="phone_primary", name="Teléfono", role="person")],
+        devices=[DeviceConfig(mac=_PHONE, slug="phone_primary", name="Phone", role="person")],
     )
 
 
 async def test_stale_untrusted_are_evicted_daily_and_alert_again(tmp_path: Path) -> None:
-    """La poda diaria olvida visitas antiguas en RAM, SQLite y SecurityMonitor a la vez."""
+    """Evict stale `untrusted` MACs in RAM, SQLite, and `SecurityMonitor` atomically each day."""
     start = 10_000_000.0
     config = _untrusted_retention_config(tmp_path / "evict.db")
     async with DeviceRepository(config.storage.db_path) as repo:
@@ -542,11 +541,11 @@ async def test_stale_untrusted_are_evicted_daily_and_alert_again(tmp_path: Path)
         await engine.evaluate_timeouts(start + 300.0)
         assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
 
-        # El vecino sigue reapareciendo a diario; el resto no vuelve a verse.
+        # Neighbor stays active daily while the remaining hosts go silent.
         for day in range(1, 8):
             await see(_NEIGHBOR, start + day * _DAY)
             await engine.evaluate_timeouts(start + day * _DAY)
-        # Siete días exactos: todavía dentro del plazo.
+        # Exactly 7 days: still inside the retention window.
         assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
         assert await repo.get_device(_VISITOR) is not None
 
@@ -555,12 +554,12 @@ async def test_stale_untrusted_are_evicted_daily_and_alert_again(tmp_path: Path)
         assert await repo.get_device(_VISITOR) is None
         assert _VISITOR not in monitor._known_macs
 
-        # Ni el dispositivo configurado, ni el gateway, ni el vecino activo se tocan.
+        # Configured devices, the gateway, and active neighbors remain untouched.
         assert set(engine._devices) == {_GATEWAY, _PHONE, _NEIGHBOR}
         assert {record.mac for record in await repo.list_devices()} == set(engine._devices)
         assert monitor._known_macs == set(engine._devices)
 
-        # Al volver, el visitante alerta otra vez (una sola); los conservados, no.
+        # When the visitor returns later, it emits `NEW_DEVICE` once again; retained hosts do not.
         assert await new_device_alerts(_VISITOR) == 1
         for mac in (_VISITOR, _VISITOR, _GATEWAY, _PHONE, _NEIGHBOR):
             await see(mac, start + 8 * _DAY + 10.0)
@@ -571,7 +570,7 @@ async def test_stale_untrusted_are_evicted_daily_and_alert_again(tmp_path: Path)
 
 
 async def test_stale_untrusted_are_evicted_at_startup(tmp_path: Path) -> None:
-    """Al arrancar se podan las filas heredadas, salvo las que se restauran en GRACE."""
+    """Prune inherited stale `untrusted` rows on startup except those restored into `GRACE`."""
     now = 10_000_000.0
     stale_ts = now - 30 * _DAY
     config = _untrusted_retention_config(tmp_path / "inherited.db")
@@ -582,7 +581,7 @@ async def test_stale_untrusted_are_evicted_at_startup(tmp_path: Path) -> None:
         await repo.upsert_device(
             mac=_PHONE, timestamp=stale_ts, slug="phone_primary", role="person"
         )
-        # Estaba presente al cortarse la luz: se verifica en GRACE antes de poder olvidarlo.
+        # Was `HOME` before downtime: enters `GRACE` first and is eligible for eviction once `AWAY`.
         await repo.upsert_device(mac=_VISITOR, timestamp=stale_ts, state=PresenceState.HOME)
 
         monitor = SecurityMonitor(config, repository=repo)
@@ -596,7 +595,7 @@ async def test_stale_untrusted_are_evicted_at_startup(tmp_path: Path) -> None:
         assert monitor._known_macs == expected
         assert engine.get_device_state(_VISITOR) == PresenceState.GRACE
 
-        # Agotada la gracia sin respuesta, la siguiente poda diaria sí lo elimina.
+        # After grace elapses unanswered, the next daily prune evicts the visitor cleanly.
         await engine.evaluate_timeouts(now + 240.0)
         assert engine.get_device_state(_VISITOR) == PresenceState.AWAY
         await engine.evaluate_timeouts(now + _DAY)
@@ -605,7 +604,7 @@ async def test_stale_untrusted_are_evicted_at_startup(tmp_path: Path) -> None:
 
 
 async def test_untrusted_eviction_without_repository_and_role_guard(tmp_path: Path) -> None:
-    """La memoria se acota también sin SQLite, y el borrado nunca afecta a roles de confianza."""
+    """Keep memory bounded even without SQLite, and guard SQL deletion to `role = 'untrusted'`."""
     start = 10_000_000.0
     engine = StateEngine(_untrusted_retention_config(tmp_path / "unused.db"), asyncio.Queue())
     await engine.process_event(NetworkEvent(timestamp=start, mac=_VISITOR, source="arp"))
@@ -623,16 +622,16 @@ async def test_untrusted_eviction_without_repository_and_role_guard(tmp_path: Pa
 
 
 def test_deployment_manifests_least_privilege_invariants() -> None:
-    """Verifica invariantes de mínimo privilegio en Docker, Compose, .dockerignore y systemd."""
+    """Verify least-privilege invariants across Docker, Compose, `.dockerignore`, and systemd."""
     root = Path(__file__).resolve().parent.parent
 
-    # docker-compose.yml: red del host, raíz de solo lectura y solo las capacidades necesarias.
+    # `docker-compose.yml`: host networking, read-only rootfs, and minimal capabilities.
     compose = yaml.safe_load((root / "deploy" / "docker-compose.yml").read_text(encoding="utf-8"))
     svc = compose["services"]["netpresence-sentinel"]
     assert svc["restart"] == "unless-stopped"
     assert svc["network_mode"] == "host"
-    # Docker no concede capacidades efectivas a un usuario distinto de root, así que el
-    # contenedor arranca como root y el ENTRYPOINT del Dockerfile baja a 1000:1000 con setpriv.
+    # Docker does not grant effective capabilities to non-root users, so the container launches as
+    # root and the Dockerfile `setpriv` ENTRYPOINT drops to UID/GID 1000 with ambient caps.
     assert svc["user"] == "0:0"
     assert svc["read_only"] is True
     assert svc["cap_drop"] == ["ALL"]
@@ -642,15 +641,15 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
     assert svc["logging"]["options"]["max-size"] == "10m"
     assert "command" not in svc and "entrypoint" not in svc
 
-    # Dockerfile: sin directiva USER; setpriv ejecuta el demonio como 1000:1000 conservando solo
-    # NET_RAW y NET_ADMIN como capacidades ambient.
+    # `Dockerfile`: no `USER` directive; `setpriv` runs the daemon as 1000:1000 keeping only
+    # `NET_RAW` and `NET_ADMIN` in the ambient capability set.
     dockerfile = (root / "deploy" / "Dockerfile").read_text(encoding="utf-8")
     instructions = dockerfile.replace("\\\n", " ")
     assert re.search(r"^USER\b", instructions, re.MULTILINE) is None
     assert "setpriv --version" in instructions
     assert "STOPSIGNAL SIGTERM" in instructions
-    # El HEALTHCHECK lee el heartbeat que el demonio escribe; debe vivir en /tmp porque es el
-    # único tmpfs escribible de un contenedor con la raíz de solo lectura.
+    # `HEALTHCHECK` reads the daemon's heartbeat file, which must live in `/tmp` because it is the
+    # sole writable tmpfs under the read-only root filesystem.
     healthcheck = re.search(r"^HEALTHCHECK\s.*?\bCMD\s+(\[.*\])\s*$", instructions, re.MULTILINE)
     assert healthcheck is not None
     health_cmd = json.loads(healthcheck.group(1))
@@ -661,7 +660,7 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
 
     def _exec_form(instruction: str) -> list[str]:
         match = re.search(rf"^{instruction}\s+(\[.*\])\s*$", instructions, re.MULTILINE)
-        assert match is not None, f"{instruction} debe usar la forma exec (JSON)"
+        assert match is not None, f"{instruction} must use JSON exec form"
         parsed = json.loads(match.group(1))
         assert isinstance(parsed, list)
         return [str(item) for item in parsed]
@@ -681,8 +680,8 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
         heartbeat_path,
     ]
 
-    # SETUID y SETGID solo los necesita setpriv para cambiar de usuario: las capacidades ambient
-    # del demonio deben ser exactamente las de red que concede compose.
+    # `SETUID`/`SETGID` are used solely by `setpriv` to drop privileges: ambient caps handed to
+    # the daemon must match the exact network capabilities declared in Compose.
     ambient_flag = next(f for f in setpriv_flags if f.startswith("--ambient-caps="))
     ambient_caps = {
         cap.lstrip("+").upper()
@@ -696,7 +695,7 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
     assert ".venv/" in dockerignore
     assert "data/" in dockerignore
 
-    # Unidad systemd: usuario propio, reinicio siempre y las mismas dos capacidades.
+    # systemd unit: dedicated unprivileged user, watchdog notifications, and the same two caps.
     unit = configparser.ConfigParser(interpolation=None, strict=False)
     unit.read(root / "deploy" / "netpresence.service", encoding="utf-8")
     service = unit["Service"]
@@ -711,15 +710,15 @@ def test_deployment_manifests_least_privilege_invariants() -> None:
     assert service["AmbientCapabilities"] == "CAP_NET_RAW CAP_NET_ADMIN"
     assert service["CapabilityBoundingSet"] == "CAP_NET_RAW CAP_NET_ADMIN"
     assert service["UMask"] == "0077"
-    # PrivateUsers=true metería el servicio en un espacio de nombres de usuario propio: sus
-    # capacidades dejarían de valer en la red del host y la captura raw fallaría. ProcSubset=pid
-    # ocultaría /proc/net, que Scapy lee para resolver interfaces y rutas.
+    # `PrivateUsers=true` isolates the service into its own user namespace where `CAP_NET_RAW`
+    # loses authority on host network interfaces; `ProcSubset=pid` hides `/proc/net`, which Scapy
+    # reads to enumerate interfaces and routing tables.
     assert "PrivateUsers" not in service
     assert "ProcSubset" not in service
 
 
 def test_gitignore_and_repository_sanitization_invariants() -> None:
-    """Verifica que secretos, certificados, capturas y bases locales queden ignorados y ausentes."""
+    """Verify secrets, certificates, captures, and local DBs are ignored and untracked."""
     root = Path(__file__).resolve().parent.parent
     gitignore = (root / ".gitignore").read_text(encoding="utf-8")
     dockerignore = (root / ".dockerignore").read_text(encoding="utf-8")
@@ -793,7 +792,7 @@ def test_gitignore_and_repository_sanitization_invariants() -> None:
     ignored = set(ignored_proc.stdout.splitlines())
     assert ignored == set(sensitive_samples)
 
-    # La plantilla y el marcador de directorio vacío deben seguir versionándose.
+    # The config template and empty directory marker must remain tracked.
     kept_proc = subprocess.run(
         ["git", "check-ignore", "--", "config.example.yaml", "data/.gitkeep"],
         cwd=root,
@@ -803,7 +802,7 @@ def test_gitignore_and_repository_sanitization_invariants() -> None:
     )
     assert kept_proc.stdout.splitlines() == []
 
-    # Ningún archivo versionado debe contener un bloque PEM de clave privada.
+    # No tracked file in the repository may contain a PEM private key block.
     private_key_re = re.compile(r"-----" + r"BEGIN [A-Z ]*PRIVATE KEY" + r"-----")
     tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
     offenders = [
@@ -813,12 +812,12 @@ def test_gitignore_and_repository_sanitization_invariants() -> None:
 
 
 async def test_monotonic_clocks_survive_forward_and_backward_ntp_jumps() -> None:
-    """Los saltos NTP en el reloj de pared no corrompen GRACE, sondeos ni cooldowns."""
+    """Ensure forward and backward NTP wall-clock jumps never skew GRACE, probing, or cooldowns."""
     wall = 1_700_000_000.0
     mono = 500.0
     cam = "aa:bb:cc:dd:ee:20"
     config = AppConfig(
-        devices=[DeviceConfig(mac=cam, slug="cam_living", name="Cámara", role="iot")],
+        devices=[DeviceConfig(mac=cam, slug="cam_living", name="Camera", role="iot")],
     )
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     bridge = MqttBridge(MqttConfig(), devices=config.devices)
@@ -861,7 +860,7 @@ async def test_monotonic_clocks_survive_forward_and_backward_ntp_jumps() -> None
             monotonic_ts=mono,
         )
     )
-    # Dispara una alerta para validar `alert_hold_sec` (300 s) frente a saltos NTP.
+    # Raise an alert to verify `alert_hold_sec` (300 s) also resists NTP steps.
     await monitor.inspect_event(
         NetworkEvent(
             timestamp=wall,
@@ -873,16 +872,16 @@ async def test_monotonic_clocks_survive_forward_and_backward_ntp_jumps() -> None
     )
     assert bridge.security_alert_active is True
 
-    # Salto NTP +3 horas en el reloj de pared, mientras el reloj monotónico solo avanza 10 s:
-    # ni la cámara sale de HOME ni la alerta caduca prematuramente.
+    # +3 hour forward NTP jump while monotonic time advances only 10 s: neither the camera leaves
+    # `HOME` nor does the security alert expire prematurely.
     wall += 3 * 3600.0
     mono += 10.0
     assert await engine.evaluate_timeouts(wall, mono_now=mono) == []
     assert engine.get_device_state(cam) == PresenceState.HOME
     assert await monitor.clear_expired_alert() is False
 
-    # Salto NTP -2 horas hacia atrás mientras el reloj monotónico completa los 60 s de inactividad:
-    # la cámara entra a GRACE puntualmente y el prober sondea al ritmo monotónico (cada 20 s).
+    # -2 hour backward NTP jump while monotonic time reaches the 60 s inactivity threshold: the
+    # camera enters `GRACE` on schedule and probing keeps its 20 s monotonic cadence.
     wall -= 2 * 3600.0
     mono += 50.0
     entered = await engine.evaluate_timeouts(wall, mono_now=mono)
@@ -894,7 +893,7 @@ async def test_monotonic_clocks_survive_forward_and_backward_ntp_jumps() -> None
     assert await prober.probe_due_targets() == 1
     assert len(probed) == 2
 
-    # Al cumplirse exactamente los 90 s de gracia IoT en reloj monotónico, pasa a AWAY.
+    # Once the full 90 s IoT grace window elapses monotonically, the camera moves to `AWAY`.
     mono += 70.0
     away = await engine.evaluate_timeouts(wall, mono_now=mono)
     assert [tr.new_state for tr in away] == [PresenceState.AWAY]

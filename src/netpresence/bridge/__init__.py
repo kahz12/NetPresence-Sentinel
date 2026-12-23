@@ -1,1 +1,1 @@
-"""Puentes de integración externa: Home Assistant vía MQTT y alertas críticas vía Telegram."""
+"""External integration bridges: Home Assistant over MQTT and out-of-band Telegram alerts."""

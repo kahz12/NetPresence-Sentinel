@@ -1,4 +1,4 @@
-"""Pruebas unitarias y asíncronas para MQTT LWT, Auto-Discovery, reconexión y orquestador."""
+"""Unit and async tests for MQTT LWT, Auto-Discovery, TLS, reconnects, and `run_daemon`."""
 
 import asyncio
 import contextlib
@@ -34,16 +34,16 @@ from netpresence.storage.repository import DeviceRepository
 
 
 async def _no_sweep(_ips: Sequence[str]) -> list[tuple[str, str]]:
-    """Barrido suave simulado: los tests nunca envían tráfico ARP real."""
+    """Stub soft-sweep transport so tests never transmit live ARP frames."""
     return []
 
 
 @dataclass(frozen=True, slots=True)
 class FakeMessage:
-    """Mensaje MQTT simulado para pruebas de suscripción.
+    """Incoming MQTT message test double.
 
-    `retain=True` imita lo que el broker entrega al suscribirse a un tópico con mensaje retenido;
-    las publicaciones reenviadas en vivo llegan siempre con `retain=False`.
+    `retain=True` mirrors stored messages replayed by the broker right after subscribing; live
+    forwards arrive with `retain=False`.
     """
 
     topic: str
@@ -52,7 +52,7 @@ class FakeMessage:
 
 
 class FakeMqttClient:
-    """Doble de prueba asíncrono compatible con `MqttClientProtocol`."""
+    """Asynchronous MQTT client test double implementing `MqttClientProtocol`."""
 
     def __init__(
         self,
@@ -72,7 +72,7 @@ class FakeMqttClient:
 
     async def __aenter__(self) -> Self:
         if self.fail_connect:
-            raise aiomqtt.MqttError("Broker temporalmente no disponible")
+            raise aiomqtt.MqttError("Broker temporarily unavailable")
         self.connected_event.set()
         return self
 
@@ -113,11 +113,11 @@ class FakeMqttClient:
             self.online_published.put_nowait(len(self.published))
 
     def push_message(self, topic: str, payload: bytes | str, *, retain: bool = False) -> None:
-        """Inyecta un mensaje entrante en el iterador `messages`."""
+        """Push an incoming broker message into the client's `messages` iterator."""
         self._incoming.put_nowait(FakeMessage(topic=topic, payload=payload, retain=retain))
 
-    def drop_connection(self, reason: str = "Mosquitto reiniciado") -> None:
-        """Simula una desconexión inesperada del broker."""
+    def drop_connection(self, reason: str = "Mosquitto restarted") -> None:
+        """Simulate an unexpected broker disconnect."""
         self._incoming.put_nowait(aiomqtt.MqttError(reason))
 
 
@@ -126,19 +126,19 @@ def _sample_devices() -> list[DeviceConfig]:
         DeviceConfig(
             mac="aa:bb:cc:dd:ee:10",
             slug="phone_primary",
-            name="Teléfono Principal",
+            name="Primary Phone",
             role="person",
         ),
         DeviceConfig(
             mac="aa:bb:cc:dd:ee:20",
             slug="cam_living",
-            name="Cámara Sala",
+            name="Living Room Camera",
             role="iot",
         ),
         DeviceConfig(
             mac="aa:bb:cc:dd:ee:30",
             slug="home_server",
-            name="Servidor Local",
+            name="Home Server",
             role="infra",
         ),
     ]
@@ -146,7 +146,7 @@ def _sample_devices() -> list[DeviceConfig]:
 
 @pytest.fixture
 def sample_config_file(tmp_path: Path) -> Path:
-    """Crea un archivo YAML válido temporal fuera del loop asíncrono."""
+    """Write a temporary valid YAML config outside the running event loop."""
     config_file = tmp_path / "config.yaml"
     db_file = tmp_path / "netpresence.db"
     config_file.write_text(
@@ -162,7 +162,7 @@ def sample_config_file(tmp_path: Path) -> Path:
                 "devices:",
                 "  - mac: 'aa:bb:cc:dd:ee:10'",
                 "    slug: 'phone_primary'",
-                "    name: 'Teléfono Principal'",
+                "    name: 'Primary Phone'",
                 "    role: 'person'",
             ]
         ),
@@ -172,7 +172,7 @@ def sample_config_file(tmp_path: Path) -> Path:
 
 
 def test_ha_discovery_payloads_for_entities() -> None:
-    """Valida payloads de discovery para device_tracker, binary_sensor y sensor."""
+    """Validate HA discovery payloads for `device_tracker`, `binary_sensor`, and `sensor`."""
     config = MqttConfig(base_topic="netpresence", discovery_prefix="homeassistant")
     envelopes = build_discovery_envelopes(config, _sample_devices())
     by_topic = {env.topic: json.loads(env.payload) for env in envelopes}
@@ -221,7 +221,7 @@ def test_ha_discovery_payloads_for_entities() -> None:
 
 
 def test_ha_discovery_isolates_multiple_instances_by_base_topic() -> None:
-    """Dos instancias con distinto `base_topic` no colisionan en tópicos ni en `unique_id`."""
+    """Verify instances with distinct `base_topic` values produce disjoint topics and unique IDs."""
     main_envelopes = build_discovery_envelopes(
         MqttConfig(base_topic="netpresence_lan"),
         _sample_devices(),
@@ -246,7 +246,7 @@ def test_ha_discovery_isolates_multiple_instances_by_base_topic() -> None:
 
 
 def test_build_presence_envelope_hysteresis_rules() -> None:
-    """Valida mapeo de estados visibles y silencio en transiciones GRACE."""
+    """Validate visible presence payloads and suppression of `GRACE` transitions."""
     config = MqttConfig()
 
     person_home = build_presence_envelope(
@@ -308,7 +308,7 @@ def test_build_presence_envelope_hysteresis_rules() -> None:
 
 
 async def test_lwt_availability_and_clean_shutdown() -> None:
-    """Valida LWT offline, publicación online al conectar y offline en apagado limpio."""
+    """Verify LWT `offline` config, `online` announcement on connect, and `offline` on shutdown."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
 
     def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
@@ -343,7 +343,7 @@ async def test_lwt_availability_and_clean_shutdown() -> None:
 
 
 async def test_exponential_reconnect_and_state_resync() -> None:
-    """Valida reconexión exponencial tras fallo inicial y caída en caliente con resincronización."""
+    """Verify backoff reconnect after initial failure and live broker drop with state resync."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
     call_count = 0
 
@@ -357,8 +357,8 @@ async def test_exponential_reconnect_and_state_resync() -> None:
     mqtt_cfg = MqttConfig(reconnect_initial_sec=0.01, reconnect_max_sec=0.04)
     bridge = MqttBridge(mqtt_cfg, devices=_sample_devices(), client_factory=factory)
 
-    # Se encolan presencia y alerta antes de conectar: `_latest_state_by_topic` conserva la
-    # instantánea autoritativa por tópico para republicarla incluso tras vaciar la cola al conectar.
+    # Enqueue presence and alert state prior to connecting: `_latest_state_by_topic` retains the
+    # authoritative per-topic snapshot so it is republished even though the queue drains on connect.
     await bridge.publish_presence(
         StateTransition(
             mac="aa:bb:cc:dd:ee:10",
@@ -384,7 +384,7 @@ async def test_exponential_reconnect_and_state_resync() -> None:
     stop_event = asyncio.Event()
     runner = asyncio.create_task(bridge.connect_and_run(stop_event))
 
-    # El primer intento falla en `__aenter__`; el segundo establece sesión y resincroniza el estado.
+    # First attempt fails inside `__aenter__`; the second succeeds and resynchronizes all state.
     first_client = await asyncio.wait_for(created.get(), timeout=1.0)
     assert first_client.fail_connect is True
 
@@ -396,7 +396,7 @@ async def test_exponential_reconnect_and_state_resync() -> None:
     assert second_map["netpresence/security/alert/state"] == "ON"
     assert second_map["netpresence/status"] == "online"
 
-    # Simula caída de Mosquitto y verifica reconexión en el intento 3 con estado preservado.
+    # Drop Mosquitto mid-session and confirm attempt 3 reconnects with state preserved.
     second_client.drop_connection()
     third_client = await asyncio.wait_for(created.get(), timeout=1.0)
     await asyncio.wait_for(third_client.online_published.get(), timeout=1.0)
@@ -412,13 +412,13 @@ async def test_exponential_reconnect_and_state_resync() -> None:
 
 
 async def test_outbound_queue_is_bounded_and_resyncs_after_overflow() -> None:
-    """Con la cola llena se descarta lo más antiguo sin bloquear y luego se republica el estado."""
+    """Evict oldest messages when outbound queue overflows and trigger a full resync on drain."""
     devices = [
-        DeviceConfig(mac="aa:bb:cc:dd:ee:10", slug="phone_primary", name="Tel", role="person"),
+        DeviceConfig(mac="aa:bb:cc:dd:ee:10", slug="phone_primary", name="Phone", role="person"),
     ]
     bridge = MqttBridge(MqttConfig(), devices=devices, max_outbound=3)
 
-    # Broker lento o caído: publicar nunca bloquea al motor de estados.
+    # Slow or unreachable broker: publishing never blocks the state engine.
     for persons_home in range(5):
         summary = MetricsSummary(online_total=persons_home, persons_home=persons_home)
         await asyncio.wait_for(bridge.publish_metrics(summary), timeout=0.5)
@@ -432,7 +432,7 @@ async def test_outbound_queue_is_bounded_and_resyncs_after_overflow() -> None:
     with contextlib.suppress(asyncio.CancelledError):
         await sender
 
-    # Primero los 3 mensajes que sobrevivieron (los más recientes), luego el estado completo.
+    # The 3 newest queued summaries publish first, followed by a full discovery + state resync.
     metrics_sent = [
         json.loads(str(payload))["persons_home"]
         for topic, payload, _qos, _retain in client.published
@@ -448,7 +448,7 @@ async def test_outbound_queue_is_bounded_and_resyncs_after_overflow() -> None:
 
 
 async def test_ha_birth_message_triggers_rediscovery() -> None:
-    """Verifica que recibir `online` en `homeassistant/status` re-publique discovery y estado."""
+    """Republish discovery and state when a live `online` arrives on `homeassistant/status`."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
 
     def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
@@ -477,7 +477,7 @@ async def test_ha_birth_message_triggers_rediscovery() -> None:
 
 
 async def test_retained_ha_birth_message_on_connect_does_not_duplicate_discovery() -> None:
-    """Un `homeassistant/status` retenido al suscribirse no debe duplicar el discovery inicial."""
+    """Ignore retained `homeassistant/status` replayed on subscribe to avoid duplicate discovery."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
 
     def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
@@ -492,10 +492,10 @@ async def test_retained_ha_birth_message_on_connect_does_not_duplicate_discovery
     client = await asyncio.wait_for(created.get(), timeout=1.0)
     await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
-    # El broker entrega el último `online` retenido de HA al suscribirse (`retain=True`): debe
-    # ignorarse porque acabamos de publicar el discovery y estados al conectar.
+    # Broker replays Home Assistant's stored `online` (`retain=True`) right after subscribe: skip
+    # because connect just published discovery and states.
     client.push_message("homeassistant/status", b"online", retain=True)
-    # Luego HA se reinicia de verdad y llega en vivo (`retain=False`): ahora sí debe republicar.
+    # Subsequent live (`retain=False`) `online` indicates an actual HA restart and triggers resync.
     client.push_message("homeassistant/status", b"online", retain=False)
     await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
@@ -509,12 +509,12 @@ async def test_retained_ha_birth_message_on_connect_does_not_duplicate_discovery
 
 
 async def test_orphan_retained_messages_are_cleared_on_connect() -> None:
-    """Al conectar se borran los retenidos propios que ya no corresponden a config.yaml.
+    """Clear stale retained discovery configs and device states belonging to this daemon on connect.
 
-    Cubre un dispositivo retirado, un cambio de rol (`phone_primary` es `person`, así que su
-    antiguo binary_sensor sobra) y estados por dispositivo de slugs o roles antiguos. Respeta lo
-    vigente, las entidades de otras integraciones, los payloads ilegibles o vacíos y los
-    reenvíos en vivo, que llegan sin la marca retain.
+    Covers retired devices, role changes (`phone_primary` is now `person`, so its old
+    `binary_sensor` config is stale), and old per-device state topics while leaving active
+    entities, other integrations' discovery payloads, malformed/empty payloads, and live echoes
+    untouched.
     """
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
 
@@ -533,7 +533,7 @@ async def test_orphan_retained_messages_are_cleared_on_connect() -> None:
         assert (orphan_filter, 1) in client.subscribed
 
     own_device = {"identifiers": ["netpresence_sentinel"], "name": "NetPresence Sentinel"}
-    other_device = {"identifiers": ["zigbee2mqtt_0x00158d"], "name": "Sensor puerta"}
+    other_device = {"identifiers": ["zigbee2mqtt_0x00158d"], "name": "Door Sensor"}
     orphans = {
         "homeassistant/binary_sensor/netpresence_old_tablet/config": json.dumps(
             {"unique_id": "netpresence_iot_old_tablet", "device": own_device}
@@ -554,15 +554,15 @@ async def test_orphan_retained_messages_are_cleared_on_connect() -> None:
         "netpresence/presence/phone_primary": "home",
         "netpresence/iot/cam_living/state": "online",
         "homeassistant/binary_sensor/zigbee_door/config": json.dumps({"device": other_device}),
-        "homeassistant/sensor/netpresence_unreadable/config": "{no es JSON",
+        "homeassistant/sensor/netpresence_unreadable/config": "{not valid JSON",
         "homeassistant/binary_sensor/netpresence_already_gone/config": "",
     }
     for topic, payload in {**orphans, **kept}.items():
         client.push_message(topic, payload, retain=True)
     client.push_message("netpresence/iot/live_echo/state", "online")
 
-    # El birth message de Home Assistant hace de barrera: el listener procesa en orden, así que
-    # cuando vuelve a publicarse `online` ya se han evaluado todos los retenidos anteriores.
+    # Use Home Assistant's birth message as a FIFO barrier: the listener processes messages in
+    # order, so once `online` republishes, every prior retained message has been inspected.
     client.push_message("homeassistant/status", b"online")
     await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
@@ -573,8 +573,8 @@ async def test_orphan_retained_messages_are_cleared_on_connect() -> None:
             if payload == "":
                 pending.discard(topic)
 
-    # Los borrados salen por la cola en el orden en que se detectaron: tras el último huérfano
-    # no debe quedar nada pendiente, y ningún tópico vigente o ajeno puede haberse borrado.
+    # Clear payloads leave the outbound queue in detection order: once the last orphan clears,
+    # nothing remains queued and no active or foreign topic has been touched.
     await asyncio.wait_for(wait_for_cleanup(), timeout=1.0)
     assert bridge.outbound_pending == 0
     cleared = {topic for topic, payload, _qos, retain in client.published if retain and not payload}
@@ -588,7 +588,7 @@ async def test_run_daemon_orchestrates_startup_and_shutdown(
     sample_config_file: Path,
     tmp_path: Path,
 ) -> None:
-    """Verifica la integración de `run_daemon` desde el sniffer hasta SQLite WAL y MQTT."""
+    """Verify full `run_daemon` wiring from packet capture through SQLite WAL, health, and MQTT."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
     sniffer_callbacks: list[Callable[[Any], None]] = []
 
@@ -644,7 +644,7 @@ async def test_run_daemon_orchestrates_startup_and_shutdown(
     client = await asyncio.wait_for(created.get(), timeout=1.0)
     await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
-    # Con la captura BPF activa el HEALTHCHECK de Docker pasa.
+    # While BPF capture is active, the Docker `HEALTHCHECK` probe succeeds.
     for _ in range(100):
         if heartbeat.exists():
             break
@@ -657,7 +657,7 @@ async def test_run_daemon_orchestrates_startup_and_shutdown(
     )
     assert ("netpresence/presence/phone_primary", "not_home", 1, True) in client.published
 
-    # Inyecta paquete ARP real del teléfono y verifica publicación `home` en MQTT.
+    # Inject a real Scapy ARP packet from the phone and confirm MQTT publishes `home`.
     arp_pkt = Ether(src="aa:bb:cc:dd:ee:10", dst="ff:ff:ff:ff:ff:ff") / ARP(
         op=1,
         hwsrc="aa:bb:cc:dd:ee:10",
@@ -674,7 +674,7 @@ async def test_run_daemon_orchestrates_startup_and_shutdown(
     stop_event.set()
     await asyncio.wait_for(daemon_task, timeout=1.0)
     assert client.published[-1] == ("netpresence/status", "offline", 1, True)
-    # Un demonio detenido nunca aparece como sano.
+    # A stopped daemon removes its heartbeat so health checks immediately report unhealthy.
     assert not heartbeat.exists()
     assert health_check([str(heartbeat)]) == 1
 
@@ -687,7 +687,7 @@ async def test_run_daemon_orchestrates_startup_and_shutdown(
 
 @pytest.fixture
 def security_config_file(tmp_path: Path) -> Path:
-    """Crea config.yaml temporal con gateway_mac y Telegram habilitado."""
+    """Create a temporary `config.yaml` with `gateway_mac` pinning and Telegram enabled."""
     config_file = tmp_path / "security_config.yaml"
     db_file = tmp_path / "security.db"
     config_file.write_text(
@@ -713,7 +713,7 @@ def security_config_file(tmp_path: Path) -> Path:
                 "devices:",
                 "  - mac: 'aa:bb:cc:dd:ee:10'",
                 "    slug: 'phone_primary'",
-                "    name: 'Teléfono Principal'",
+                "    name: 'Primary Phone'",
                 "    role: 'person'",
             ]
         ),
@@ -726,11 +726,11 @@ async def test_run_daemon_security_alerts_end_to_end(
     security_config_file: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Comprueba que intrusos y spoofing en `run_daemon` publiquen en MQTT y notifiquen Telegram.
+    """Verify unknown MACs and ARP spoofing flow end-to-end through `run_daemon` to MQTT/Telegram.
 
-    `NEW_DEVICE` (WARNING) enciende el sensor en Home Assistant sin enviar a Telegram; un
-    `IP_SPOOF` contra el gateway (CRITICAL) rearma el sensor y despacha la alerta por Telegram. La
-    IP del propio host queda protegida sin declararla en config.yaml.
+    `NEW_DEVICE` (`WARNING`) turns on the Home Assistant problem sensor without hitting Telegram;
+    a `CRITICAL` gateway `IP_SPOOF` rearms the sensor and notifies Telegram. The local Sentinel
+    host's own IP is also protected automatically without being declared in `config.yaml`.
     """
     sniffer_module = "netpresence.ingestor.sniffer"
     monkeypatch.setattr(f"{sniffer_module}._resolve_interface_mac", lambda _: "aa:bb:cc:00:00:05")
@@ -793,7 +793,7 @@ async def test_run_daemon_security_alerts_end_to_end(
     client = await asyncio.wait_for(created.get(), timeout=1.0)
     await asyncio.wait_for(client.online_published.get(), timeout=1.0)
 
-    # Un dispositivo desconocido que se conecta enciende el sensor de problema en Home Assistant.
+    # An unknown MAC joining the LAN switches the Home Assistant problem sensor to `ON`.
     intruder_pkt = Ether(src="02:aa:bb:cc:dd:77", dst="ff:ff:ff:ff:ff:ff") / ARP(
         op=1,
         hwsrc="02:aa:bb:cc:dd:77",
@@ -815,7 +815,7 @@ async def test_run_daemon_security_alerts_end_to_end(
     assert new_device_attrs["details"]["is_randomized_mac"] is True
     assert telegram_sent.empty()
 
-    # Un ARP que suplanta al gateway emite un CRITICAL por MQTT y por Telegram.
+    # An ARP reply spoofing the gateway triggers a `CRITICAL` alert over both MQTT and Telegram.
     spoof_pkt = Ether(src="de:ad:be:ef:00:99", dst="ff:ff:ff:ff:ff:ff") / ARP(
         op=2,
         hwsrc="de:ad:be:ef:00:99",
@@ -824,8 +824,8 @@ async def test_run_daemon_security_alerts_end_to_end(
     )
     sniffer_callbacks[0](spoof_pkt)
 
-    # El sensor seguía en ON por el intruso: la alerta nueva publica primero OFF y luego ON para
-    # generar un flanco ascendente que dispare automatizaciones en Home Assistant.
+    # Because the problem sensor was already `ON` from the unknown MAC, the new alert publishes
+    # `OFF` then `ON` so Home Assistant observes a fresh rising edge for `to: "on"` automations.
     alert_states: list[str] = []
     while not alert_states or alert_states[-1] != "ON":
         topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
@@ -837,7 +837,7 @@ async def test_run_daemon_security_alerts_end_to_end(
     assert tg_body["chat_id"] == "-100777"
     assert "IP_SPOOF" in str(tg_body["text"])
 
-    # El mismo atacante reclama la IP del host de Sentinel, la otra mitad del intermediario.
+    # The same attacker claims Sentinel's own host IP—the other half of a MitM spoof.
     sniffer_callbacks[0](
         Ether(src="de:ad:be:ef:00:99", dst="aa:bb:cc:00:00:05")
         / ARP(op=2, hwsrc="de:ad:be:ef:00:99", psrc="192.168.1.5", pdst="192.168.1.5")
@@ -860,7 +860,7 @@ def _run_tls_handshake(
     server_ctx: ssl.SSLContext,
     server_hostname: str,
 ) -> None:
-    """Ejecuta un handshake TLS en memoria sobre `socket.socketpair` sin abrir puertos."""
+    """Perform an in-memory TLS handshake over `socket.socketpair` without binding any port."""
     srv_sock, cli_sock = socket.socketpair()
 
     def _serve() -> None:
@@ -885,7 +885,7 @@ def _run_tls_handshake(
 async def test_default_client_factory_plain_tcp_skips_tls_params(
     tls_cert_files: dict[str, Path],
 ) -> None:
-    """Con `tls_enabled=False` no configura TLS ni pasa `tls_insecure` (evita ValueError)."""
+    """Ensure `tls_enabled=False` leaves TLS parameters unset and `tls_insecure` as `None`."""
     cfg = MqttConfig(
         host="127.0.0.1",
         port=1883,
@@ -899,8 +899,8 @@ async def test_default_client_factory_plain_tcp_skips_tls_params(
     assert client._tls_params is None
     assert client._tls_insecure is None
 
-    # Ejercita `_set_tls_params` directamente porque paho-mqtt rechaza con `ValueError`
-    # cualquier valor booleano de `tls_insecure` cuando no existe un contexto SSL previo.
+    # Exercise `_set_tls_params` directly: paho-mqtt raises `ValueError` if given any boolean for
+    # `tls_insecure` when no SSL context is attached.
     client._set_tls_params()
     assert client._client._ssl_context is None
 
@@ -908,10 +908,10 @@ async def test_default_client_factory_plain_tcp_skips_tls_params(
 async def test_default_client_factory_tls_handshakes(
     tls_cert_files: dict[str, Path],
 ) -> None:
-    """Verifica TLS con CA del sistema, CA propia, hostname check y rechazo de CA atacante."""
+    """Verify system-CA TLS, private-CA TLS, SAN hostname checks, and untrusted-CA rejection."""
     will = aiomqtt.Will(topic="netpresence/status", payload="offline", qos=1, retain=True)
 
-    # TLS con CA del sistema (`ca_cert=None`): verifica certificado y hostname por defecto.
+    # System-CA TLS (`ca_cert=None`): enforces both certificate signature and hostname checks.
     sys_cfg = MqttConfig(host="broker.example", port=8883, tls_enabled=True)
     sys_client = _default_client_factory(sys_cfg, will)
     assert isinstance(sys_client, aiomqtt.Client)
@@ -946,8 +946,8 @@ async def test_default_client_factory_tls_handshakes(
         assert ctx is not None
         return ctx
 
-    # Con certificado firmado por la CA configurada y un host presente como IP o DNS en
-    # `subjectAltName`, el handshake prospera con la verificación de identidad estricta.
+    # Certificate signed by the configured CA with IP or DNS present in `subjectAltName` succeeds
+    # under strict identity verification.
     _run_tls_handshake(
         _build_client_ctx("127.0.0.1", tls_cert_files["ca"], insecure=False),
         server_ctx,
@@ -959,8 +959,8 @@ async def test_default_client_factory_tls_handshakes(
         "mosquitto.lan",
     )
 
-    # Un host ausente de `subjectAltName` se rechaza con `tls_insecure=False` aunque la firma
-    # criptográfica de la CA sea válida.
+    # A host missing from `subjectAltName` is rejected when `tls_insecure=False` even with a valid
+    # CA signature.
     with pytest.raises(ssl.SSLCertVerificationError):
         _run_tls_handshake(
             _build_client_ctx("192.168.1.10", tls_cert_files["ca"], insecure=False),
@@ -968,16 +968,16 @@ async def test_default_client_factory_tls_handshakes(
             "192.168.1.10",
         )
 
-    # `tls_insecure=True` desactiva únicamente `check_hostname`, permitiendo conectar cuando el
-    # nombre o la IP no coinciden con el SAN pero el certificado sí procede de la CA esperada.
+    # `tls_insecure=True` relaxes only `check_hostname`, allowing a non-SAN IP/name when the
+    # certificate still chains to the configured CA.
     _run_tls_handshake(
         _build_client_ctx("192.168.1.10", tls_cert_files["ca"], insecure=True),
         server_ctx,
         "192.168.1.10",
     )
 
-    # La verificación de firma contra la CA (`CERT_REQUIRED`) permanece activa incluso con
-    # `tls_insecure=True`, de modo que un certificado emitido por otra autoridad se rechaza.
+    # CA signature verification (`CERT_REQUIRED`) remains enforced even with `tls_insecure=True`,
+    # so certificates signed by an unrelated authority are still rejected.
     with pytest.raises(ssl.SSLCertVerificationError):
         _run_tls_handshake(
             _build_client_ctx("192.168.1.10", tls_cert_files["other_ca"], insecure=True),
@@ -990,7 +990,7 @@ async def test_connect_and_run_logs_tls_status_and_insecure_warning(
     tls_cert_files: dict[str, Path],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Al conectar con TLS registra `(TLS)` y advierte una vez si `tls_insecure=true`."""
+    """Log `(TLS)` on connect and emit a warning when `tls_insecure=true` is active."""
     created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
 
     def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
@@ -1021,6 +1021,6 @@ async def test_connect_and_run_logs_tls_status_and_insecure_warning(
     )
     assert any(
         record.levelno == logging.INFO
-        and "Conectado al broker MQTT 192.168.1.10:8883 (TLS)" in record.message
+        and "Connected to MQTT broker 192.168.1.10:8883 (TLS)" in record.message
         for record in caplog.records
     )

@@ -4,16 +4,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# El demonio notifica READY=1 al abrir el socket BPF, envía WATCHDOG=1 cada 15 s mientras la
-# captura sigue activa y emite STOPPING=1 al detenerse, replicando el HEALTHCHECK de Docker.
+# The daemon signals `READY=1` once the BPF socket opens, sends `WATCHDOG=1` every 15 s while
+# capture stays active, and sends `STOPPING=1` on exit—matching Docker's HEALTHCHECK behavior.
 Type=notify
 NotifyAccess=main
 WatchdogSec=60
 User=netpresence
 Group=netpresence
 WorkingDirectory=/opt/netpresence-sentinel
-# Redirige la caché de Scapy al /tmp privado (PrivateTmp=true) dado que ProtectSystem=strict monta
-# el resto del sistema de archivos en solo lectura.
+# Redirect Scapy's cache to the private `/tmp` (`PrivateTmp=true`) since `ProtectSystem=strict`
+# mounts the rest of the filesystem read-only.
 Environment="XDG_CACHE_HOME=/tmp"
 ExecStart=/opt/netpresence-sentinel/.venv/bin/netpresence --config /opt/netpresence-sentinel/config.yaml
 Restart=always
@@ -21,10 +21,10 @@ RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=15
 
-# Mínimo privilegio: concede únicamente las capacidades de sockets raw para captura BPF y sondeo L2.
-# Se omiten deliberadamente PrivateUsers=true (aislaría el servicio en un user namespace donde
-# CAP_NET_RAW pierde validez sobre las interfaces de red del host) y ProcSubset=pid (ocultaría
-# /proc/net, que Scapy lee al resolver interfaces y tablas de enrutamiento).
+# Least privilege: grant only the raw socket capabilities needed for BPF capture and L2 probing.
+# `PrivateUsers=true` is intentionally omitted (it places the service in a separate user namespace
+# where `CAP_NET_RAW` loses authority over host network interfaces), and `ProcSubset=pid` is
+# omitted because it hides `/proc/net`, which Scapy reads to resolve interfaces and routing tables.
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 NoNewPrivileges=true
@@ -39,7 +39,7 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectHostname=true
 ProtectProc=invisible
-# AF_PACKET permite captura e inyección L2; AF_NETLINK habilita la consulta de interfaces y rutas.
+# `AF_PACKET` enables L2 capture/injection; `AF_NETLINK` allows interface and route inspection.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
 RestrictNamespaces=true
 RestrictRealtime=true

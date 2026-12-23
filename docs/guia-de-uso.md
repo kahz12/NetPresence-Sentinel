@@ -5,6 +5,9 @@ para leerse de principio a fin la primera vez y para consultarse por secciones d
 
 English version: [user-guide.md](user-guide.md)
 
+El demonio emite sus registros, la salida de `--check-config` y los mensajes de Telegram en inglés.
+Esta guía cita esos textos literalmente y explica su significado en español.
+
 ## Índice
 
 1. [Introducción](#1-introducción)
@@ -162,7 +165,8 @@ docker compose -f deploy/docker-compose.yml run --rm netpresence-sentinel \
 ```
 
 La primera vez construye la imagen. Si la configuración es válida verás un resumen sin
-contraseñas ni tokens; si no, un mensaje `Error fatal de inicio` que indica la clave incorrecta.
+contraseñas ni tokens que empieza por `Valid configuration`; si no, un mensaje
+`Fatal startup error` que indica la clave incorrecta.
 
 **Paso 3. Arrancar:**
 
@@ -606,8 +610,8 @@ Sentinel); las de otras integraciones MQTT que usen el mismo prefijo no se tocan
 deja una línea en el registro:
 
 ```text
-Entidad huérfana retirada de Home Assistant (homeassistant/binary_sensor/netpresence_<slug>/config)
-Estado retenido huérfano borrado del broker (netpresence/iot/<slug>/state)
+Orphan entity removed from Home Assistant (homeassistant/binary_sensor/netpresence_<slug>/config)
+Orphan retained state cleared from broker (netpresence/iot/<slug>/state)
 ```
 
 ---
@@ -1051,7 +1055,8 @@ telegram:
 ### 9.4 Funcionamiento
 
 - Los mensajes incluyen la severidad, el tipo, la MAC, la IP, la hora en UTC y los detalles en
-  JSON (fabricante, nombre de equipo, puertos, dominio, según el tipo).
+  JSON (fabricante, nombre de equipo, puertos, dominio, según el tipo). Sus etiquetas aparecen en
+  inglés: `Event` (evento), `Time` (hora) y `Details` (detalles).
 - El envío ocurre en segundo plano: un Telegram lento o caído nunca retrasa la detección.
 - Se envía como máximo un mensaje por segundo, el límite de Telegram por chat. Si Telegram
   responde "demasiadas peticiones" (HTTP 429), el demonio espera el tiempo que indica, hasta 30
@@ -1155,15 +1160,16 @@ Formato: `fecha | nivel | módulo | mensaje`. Niveles disponibles con `--log-lev
 
 Mensajes útiles en el arranque:
 
-- `Iniciando NetPresence Sentinel vX (iface=..., broker=..., dispositivos=N)`.
-- `Captura pasiva BPF iniciada en interfaz ...`: la captura funciona.
-- `ActiveProber iniciado (...)`: sondeo y barrido en marcha.
-- `Conectado al broker MQTT ...`: conexión con el broker establecida.
-- `Entidad huérfana retirada de Home Assistant (...)`: se eliminó la entidad de un dispositivo
+- `Starting NetPresence Sentinel vX (iface=..., broker=..., devices=N)`: el demonio arranca con N
+  dispositivos configurados.
+- `Passive BPF capture started on interface ...`: la captura funciona.
+- `ActiveProber started (...)`: sondeo y barrido en marcha.
+- `Connected to MQTT broker ...`: conexión con el broker establecida.
+- `Orphan entity removed from Home Assistant (...)`: se eliminó la entidad de un dispositivo
   retirado o que cambió de `slug` o de `role` (sección 5.6).
 
-Con `DEBUG` se registra también cada barrido (`Barrido suave de ... completado: N hosts
-respondieron`) y cada sondeo.
+Con `DEBUG` se registra también cada barrido (`Soft sweep of ... completed: N hosts responded`) y
+cada sondeo.
 
 ### 11.2 Salud
 
@@ -1268,16 +1274,16 @@ Ningún dato sale de tu red salvo los mensajes de Telegram.
 
 | Mensaje | Causa | Solución |
 | :--- | :--- | :--- |
-| `Archivo de configuración no encontrado` | Ruta de `--config` incorrecta | Comprueba la ruta. En Docker el archivo se monta en `/app/config.yaml`. |
-| `Error fatal de inicio: ... validation error ...` | Valor fuera de rango, clave desconocida o tipo incorrecto | El mensaje indica la clave. Corrige y valida con `--check-config`. |
-| `probe_interval_sec debe ser menor que ...` | Sondeo más lento que el periodo de gracia | Baja `probe_interval_sec` o sube los periodos de gracia. |
-| `network.subnet ... tiene N hosts` | Subred demasiado grande para el barrido | Usa una subred de 1024 hosts o menos, o `presence.sweep_enabled: false`. |
-| `Dirección MAC duplicada` o `Slug duplicado` | Dos entradas de `devices` iguales | Elimina el duplicado. |
+| `Configuration file not found` | Ruta de `--config` incorrecta | Comprueba la ruta. En Docker el archivo se monta en `/app/config.yaml`. |
+| `Fatal startup error: ... validation error ...` | Valor fuera de rango, clave desconocida o tipo incorrecto | El mensaje indica la clave. Corrige y valida con `--check-config`. |
+| `probe_interval_sec must be less than ...` | Sondeo más lento que el periodo de gracia | Baja `probe_interval_sec` o sube los periodos de gracia. |
+| `network.subnet ... has N hosts` | Subred demasiado grande para el barrido | Usa una subred de 1024 hosts o menos, o `presence.sweep_enabled: false`. |
+| `Duplicate MAC address` o `Duplicate slug` | Dos entradas de `devices` iguales | Elimina el duplicado. |
 | `Input should be a valid string` | Una contraseña o un token formado solo por dígitos y sin comillas | Escríbelo entre comillas. |
-| `YAML inválido en ... (línea N, columna M)` | Error de sintaxis: comilla sin cerrar, sangría incorrecta o tabuladores | Revisa la línea indicada. El mensaje nunca cita su contenido. |
-| `mqtt.ca_cert no existe` o `no contiene un certificado CA PEM válido` | Ruta incorrecta, archivo sin permisos de lectura o PEM inválido con `mqtt.tls_enabled: true` | Comprueba la ruta, los permisos para UID 1000 o `netpresence`, y el montaje `:ro` en Docker. |
-| `Error al iniciar captura BPF ... Operation not permitted` | Faltan `CAP_NET_RAW` o `CAP_NET_ADMIN` | Usa Docker Compose, la unidad systemd o `setpriv` (sección 3). |
-| `Error al iniciar captura BPF ... Interface '...' not found` | La interfaz no existe | Revisa `network.interface` con `ip -br link`. |
+| `Invalid YAML in ... (line N, column M)` | Error de sintaxis: comilla sin cerrar, sangría incorrecta o tabuladores | Revisa la línea indicada. El mensaje nunca cita su contenido. |
+| `mqtt.ca_cert does not exist` o `does not contain a valid CA PEM certificate` | Ruta incorrecta, archivo sin permisos de lectura o PEM inválido con `mqtt.tls_enabled: true` | Comprueba la ruta, los permisos para UID 1000 o `netpresence`, y el montaje `:ro` en Docker. |
+| `Failed to start BPF capture ... Operation not permitted` | Faltan `CAP_NET_RAW` o `CAP_NET_ADMIN` | Usa Docker Compose, la unidad systemd o `setpriv` (sección 3). |
+| `Failed to start BPF capture ... Interface '...' not found` | La interfaz no existe | Revisa `network.interface` con `ip -br link`. |
 | `Permission denied` sobre `data/` | El usuario del servicio no puede escribir | Docker: `sudo chown 1000:1000 data`. systemd: `sudo chown netpresence:netpresence data`. |
 
 ### 13.2 Presencia
@@ -1306,7 +1312,7 @@ Ningún dato sale de tu red salvo los mensajes de Telegram.
 
 | Síntoma | Causa probable | Solución |
 | :--- | :--- | :--- |
-| No aparece el dispositivo NetPresence Sentinel | Integración MQTT ausente, prefijo distinto o credenciales incorrectas | Revisa `mqtt.discovery_prefix` y busca `Conectado al broker MQTT` en los registros. |
+| No aparece el dispositivo NetPresence Sentinel | Integración MQTT ausente, prefijo distinto o credenciales incorrectas | Revisa `mqtt.discovery_prefix` y busca `Connected to MQTT broker` en los registros. |
 | Entidades `unavailable` | El demonio está detenido o desconectado del broker | Revisa los registros del demonio y que el broker esté en marcha. |
 | Desconexiones continuas del broker | Dos clientes con el mismo `client_id` | Usa un `mqtt.client_id` distinto en cada instancia. |
 | Los estados no se actualizan tras reiniciar Home Assistant | El broker no reenvía el mensaje de nacimiento | Comprueba que Home Assistant publica `homeassistant/status`; reinicia el demonio. |
@@ -1325,8 +1331,8 @@ Ningún dato sale de tu red salvo los mensajes de Telegram.
 
 | Síntoma | Causa probable | Solución |
 | :--- | :--- | :--- |
-| Estado `unhealthy` | La captura está caída (interfaz desconectada) o el comando no incluye `--heartbeat-file` | Revisa los mensajes `Captura BPF ... inactiva` y el comando del contenedor. |
-| El contenedor se reinicia en bucle | Error de configuración | `docker logs netpresence-sentinel` muestra `Error fatal de inicio`. |
+| Estado `unhealthy` | La captura está caída (interfaz desconectada) o el comando no incluye `--heartbeat-file` | Revisa los mensajes `BPF capture ... is inactive` y el comando del contenedor. |
+| El contenedor se reinicia en bucle | Error de configuración | `docker logs netpresence-sentinel` muestra `Fatal startup error`. |
 
 ---
 

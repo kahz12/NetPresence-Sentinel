@@ -1,4 +1,4 @@
-"""Pruebas unitarias y asíncronas para SQLite WAL, PacketSniffer y ActiveProber."""
+"""Unit and async tests for SQLite WAL persistence, `PacketSniffer`, and `ActiveProber`."""
 
 import asyncio
 import threading
@@ -27,7 +27,7 @@ from netpresence.storage.repository import DeviceRepository
 
 
 class FakeSnifferBackend:
-    """Backend simulado en hilo para probar PacketSniffer sin sockets raw."""
+    """Thread-capable test double for exercising `PacketSniffer` without raw sockets."""
 
     def __init__(
         self,
@@ -50,7 +50,7 @@ class FakeSnifferBackend:
         self._on_started()
 
     def emit_from_thread(self, packet: Any) -> None:
-        """Dispara `on_packet` desde un hilo separado como haría Scapy AsyncSniffer."""
+        """Invoke `on_packet` from a background thread, matching Scapy's `AsyncSniffer`."""
         thread = threading.Thread(target=self._on_packet, args=(packet,), daemon=True)
         thread.start()
         thread.join(timeout=1.0)
@@ -61,7 +61,7 @@ class FakeSnifferBackend:
 
 
 async def test_repository_wal_mode_upsert_coalesce_and_events(tmp_path: Path) -> None:
-    """Valida modo WAL, preservación COALESCE en upsert_device y registro en events_log."""
+    """Verify WAL mode, `COALESCE` metadata preservation in `upsert_device`, and `events_log`."""
     db_path = tmp_path / "nested" / "netpresence.db"
     async with DeviceRepository(db_path) as repo:
         assert await repo.get_journal_mode() == "wal"
@@ -70,14 +70,14 @@ async def test_repository_wal_mode_upsert_coalesce_and_events(tmp_path: Path) ->
             mac="AA-BB-CC-DD-EE-10",
             timestamp=1000.0,
             slug="phone_primary",
-            name="Teléfono",
+            name="Phone",
             role="person",
             last_ip="192.168.1.50",
             hostname="pixel-ale",
             state=PresenceState.HOME,
         )
-        # Simula una trama ARP posterior que llega sin hostname ni rol conocido: `COALESCE` y
-        # `CASE` en SQL deben preservar los metadatos aprendidos antes por DHCP o config.yaml.
+        # Simulate a later ARP frame lacking hostname and configured role: SQL `COALESCE` and
+        # `CASE` must preserve metadata learned earlier via DHCP or `config.yaml`.
         await repo.upsert_device(
             mac="aa:bb:cc:dd:ee:10",
             timestamp=1060.0,
@@ -120,20 +120,20 @@ async def test_repository_wal_mode_upsert_coalesce_and_events(tmp_path: Path) ->
 
 
 async def test_repository_batch_commits_once_and_prunes_iot_baselines(tmp_path: Path) -> None:
-    """Valida atomicidad de `batch()`, poda de baselines huérfanas/antiguas y reset por MAC."""
+    """Verify `batch()` atomicity, orphan/aged baseline pruning, and per-MAC baseline reset."""
     active_iot = "aa:bb:cc:dd:ee:20"
     retired_iot = "aa:bb:cc:dd:ee:21"
     db_path = tmp_path / "batch_prune.db"
 
     async with DeviceRepository(db_path) as repo:
-        # Un fallo dentro de `batch()` revierte todo el bloque atómicamente.
-        with pytest.raises(RuntimeError, match="fallo simulado"):
+        # An exception inside `batch()` rolls back the entire transaction atomically.
+        with pytest.raises(RuntimeError, match="simulated failure"):
             async with repo.batch():
                 await repo.upsert_device(mac=active_iot, timestamp=1000.0, role="iot")
-                raise RuntimeError("fallo simulado")
+                raise RuntimeError("simulated failure")
         assert await repo.get_device(active_iot) is None
 
-        # Escrituras válidas en `batch()` se confirman juntas al salir.
+        # Valid writes inside `batch()` commit together on exit.
         async with repo.batch():
             await repo.save_iot_port_baseline(active_iot, {80, 554}, 1000.0)
             await repo.save_iot_port_baseline(retired_iot, {22}, 1000.0)
@@ -141,19 +141,19 @@ async def test_repository_batch_commits_once_and_prunes_iot_baselines(tmp_path: 
             await repo.record_iot_dns_domains(active_iot, {"fresh.vendor.example"}, 5000.0)
             await repo.record_iot_dns_domains(retired_iot, {"retired.example"}, 5000.0)
 
-        # Poda de baselines huérfanas: elimina las de `retired_iot` y conserva las de `active_iot`.
+        # Orphan baseline pruning removes `retired_iot` rows while preserving `active_iot`.
         assert await repo.prune_orphan_iot_baselines([active_iot]) == 4
         has_retired, _ports, _ts = await repo.get_iot_port_baseline(retired_iot)
         assert has_retired is False
         assert await repo.get_iot_dns_baseline(retired_iot) == (None, set())
 
-        # Poda de dominios antiguos: borra `old.cdn.example` preservando el ancla `__baseline__`.
+        # Aged domain pruning removes `old.cdn.example` while preserving the `__baseline__` anchor.
         assert await repo.prune_iot_dns_baseline(older_than_ts=2000.0) == 1
         started_at, domains = await repo.get_iot_dns_baseline(active_iot)
         assert started_at == 1000.0
         assert domains == {"fresh.vendor.example"}
 
-        # Reset explícito de un dispositivo: elimina ambas tablas para esa MAC.
+        # Explicit device reset clears both port and DNS baseline tables for that MAC.
         ports_removed, dns_removed = await repo.reset_iot_baselines(active_iot)
         assert ports_removed == 3
         assert dns_removed == 2
@@ -162,9 +162,8 @@ async def test_repository_batch_commits_once_and_prunes_iot_baselines(tmp_path: 
 
 
 def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
-    """Valida parseo de frames Scapy reales (ARP, Gratuitous ARP, DHCP, mDNS) y filtros."""
-    # ARP gratuito (IP de origen igual a la de destino): un equipo anuncia su propia IP,
-    # normalmente al conectarse a la red o al cambiar de dirección.
+    """Validate parsing of wire-dissected Scapy ARP, Gratuitous ARP, DHCP, and mDNS frames."""
+    # Gratuitous ARP (`psrc == pdst`): host announces its own IP upon joining or renumbering.
     garp_raw = Ether(
         bytes(
             Ether(src="AA:BB:CC:DD:EE:10", dst="ff:ff:ff:ff:ff:ff")
@@ -178,8 +177,8 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert garp_event.source == "arp"
     assert garp_event.is_gratuitous_arp is True
 
-    # ARP Probe (RFC 5227): antes de usar una IP el equipo comprueba si está libre enviando
-    # psrc=0.0.0.0. Aún no tiene IP, pero su MAC ya prueba que está en la red.
+    # ARP Probe (RFC 5227): host checks address availability using `psrc=0.0.0.0`. No IP is
+    # assigned yet, but the MAC proves presence on the segment.
     probe_raw = Ether(
         bytes(
             Ether(src="aa:bb:cc:dd:ee:11", dst="ff:ff:ff:ff:ff:ff")
@@ -192,8 +191,7 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert probe_event.ip is None
     assert probe_event.is_gratuitous_arp is False
 
-    # DHCP REQUEST del cliente: aporta la IP solicitada (opción 50) y el nombre del equipo
-    # (opción 12).
+    # Client DHCP REQUEST: carries the requested IP (option 50) and client hostname (option 12).
     dhcp_req_raw = Ether(
         bytes(
             Ether(src="aa:bb:cc:dd:ee:12", dst="ff:ff:ff:ff:ff:ff")
@@ -217,8 +215,8 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert dhcp_event.ip == "192.168.1.55"
     assert dhcp_event.hostname == "iphone-ale"
 
-    # La respuesta del servidor DHCP (BOOTREPLY) se descarta: la envía el router y no prueba
-    # que el cliente destinatario esté conectado.
+    # Server DHCP reply (BOOTREPLY) is discarded: sent by the router, so it does not prove client
+    # presence on the LAN.
     dhcp_reply_raw = Ether(
         bytes(
             Ether(src="aa:bb:cc:dd:ee:01", dst="aa:bb:cc:dd:ee:12")
@@ -230,7 +228,7 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     )
     assert parse_packet(dhcp_reply_raw, now=103.0) is None
 
-    # Respuesta mDNS con registro A: el nombre `<equipo>.local` se guarda sin el sufijo.
+    # mDNS response with an A record: `<host>.local` is stripped of its `.local` suffix.
     mdns_raw = Ether(
         bytes(
             Ether(src="aa:bb:cc:dd:ee:20", dst="01:00:5e:00:00:fb")
@@ -246,7 +244,7 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert mdns_event.ip == "192.168.1.60"
     assert mdns_event.hostname == "cam-living"
 
-    # Una MAC de origen nula (o broadcast) no identifica a ningún dispositivo y se descarta.
+    # All-zero (or broadcast) source MAC does not identify any real device and is dropped.
     bad_arp = Ether(
         bytes(
             Ether(src="00:00:00:00:00:00", dst="ff:ff:ff:ff:ff:ff")
@@ -257,7 +255,7 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
 
 
 def test_parse_packet_keeps_both_macs_of_an_arp_frame() -> None:
-    """El evento conserva la MAC del ARP y la de la trama, y señala cuándo difieren."""
+    """Preserve both ARP `hwsrc` and Ethernet source MAC, flagging mismatches accurately."""
     arp = ARP(op=2, hwsrc="AA:BB:CC:DD:EE:10", psrc="192.168.1.50", pdst="192.168.1.1")
 
     def parse(packet: Any) -> NetworkEvent:
@@ -273,7 +271,7 @@ def test_parse_packet_keeps_both_macs_of_an_arp_frame() -> None:
     assert (forged.mac, forged.frame_mac) == ("aa:bb:cc:dd:ee:10", "de:ad:be:ef:00:01")
     assert forged.arp_mac_mismatch is True
 
-    # Sin cabecera Ethernet no hay con qué comparar.
+    # Without an outer Ethernet header there is no L2 source to compare against.
     bare = parse(arp)
     assert bare.frame_mac is None
     assert bare.arp_mac_mismatch is False
@@ -282,7 +280,7 @@ def test_parse_packet_keeps_both_macs_of_an_arp_frame() -> None:
 async def test_host_binding_reports_current_interface_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`host_binding` consulta la IP en cada llamada y omite interfaces sin MAC o sin IP."""
+    """Verify `host_binding` queries the live IP per call and returns `None` when incomplete."""
     addresses: list[str | None] = ["192.168.1.5", "192.168.1.6", None]
     monkeypatch.setattr(
         "netpresence.ingestor.sniffer._resolve_interface_ip",
@@ -294,12 +292,12 @@ async def test_host_binding_reports_current_interface_address(
     assert sniffer.host_binding() == ("192.168.1.6", "aa:bb:cc:00:00:05")
     assert sniffer.host_binding() is None
 
-    # Sin MAC conocida (captura aún sin iniciar) ni siquiera se consulta la dirección.
+    # Before capture resolves a MAC, `host_binding` short-circuits without querying the IP.
     assert PacketSniffer(NetworkConfig(), queue).host_binding() is None
 
 
 async def test_packet_sniffer_threadsafe_handoff_and_startup_error() -> None:
-    """Comprueba la entrega thread-safe desde Scapy y la propagación de fallos de permisos BPF."""
+    """Verify thread-safe queue handoff from Scapy and propagation of BPF permission failures."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     backends: list[FakeSnifferBackend] = []
 
@@ -339,7 +337,7 @@ async def test_packet_sniffer_threadsafe_handoff_and_startup_error() -> None:
         return FakeSnifferBackend(
             on_packet,
             on_started,
-            startup_error=PermissionError("CAP_NET_RAW requerido"),
+            startup_error=PermissionError("CAP_NET_RAW required"),
         )
 
     failing_sniffer = PacketSniffer(NetworkConfig(), queue, sniffer_factory=failing_factory)
@@ -348,7 +346,7 @@ async def test_packet_sniffer_threadsafe_handoff_and_startup_error() -> None:
 
 
 async def test_packet_sniffer_fails_fast_when_startup_times_out_without_exception() -> None:
-    """Si el backend no queda activo dentro de `start_timeout_sec`, limpia y lanza RuntimeError."""
+    """Fail fast and clean up when the capture backend stalls past `start_timeout_sec`."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
 
     class _HungBackend:
@@ -358,7 +356,7 @@ async def test_packet_sniffer_fails_fast_when_startup_times_out_without_exceptio
             self.stopped = False
 
         def start(self) -> None:
-            # Simula un hilo que nunca activa `started_event` ni publica excepción.
+            # Emulate a capture thread that neither sets `started_event` nor records an exception.
             return None
 
         def stop(self, join: bool = True) -> None:
@@ -381,14 +379,14 @@ async def test_packet_sniffer_fails_fast_when_startup_times_out_without_exceptio
         sniffer_factory=hung_factory,
         start_timeout_sec=0.05,
     )
-    with pytest.raises(RuntimeError, match="no quedó activa"):
+    with pytest.raises(RuntimeError, match="did not become active"):
         await sniffer.start()
     assert sniffer.is_capturing is False
     assert len(created) == 1
 
 
 async def test_active_prober_interval_and_probe_event_emission() -> None:
-    """Valida primer sondeo inmediato en GRACE, respeto de probe_interval_sec y evento `probe`."""
+    """Verify immediate initial `GRACE` probe, `probe_interval_sec` pacing, and `probe` events."""
     now = 1000.0
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     probed_calls: list[tuple[str, str]] = []
@@ -414,17 +412,17 @@ async def test_active_prober_interval_and_probe_event_emission() -> None:
         clock=lambda: now,
     )
 
-    # Un dispositivo recién entrado en GRACE se sondea en el primer tick, sin esperar.
+    # A host newly entering `GRACE` is probed on the very first tick without waiting.
     assert await prober.probe_due_targets() == 1
     assert probed_calls == [("192.168.1.50", "aa:bb:cc:dd:ee:10")]
     assert queue.empty()
 
-    # A los 10 s no se repite: probe_interval_sec es 20.
+    # After 10 s the interval (20 s) has not elapsed, so no probe is sent.
     now = 1010.0
     assert await prober.probe_due_targets() == 0
     assert len(probed_calls) == 1
 
-    # A los 20 s se sondea de nuevo; esta vez el celular responde y se encola un evento `probe`.
+    # At 20 s a second probe fires; the phone replies and enqueues a `probe` event.
     now = 1020.0
     respond = True
     assert await prober.probe_due_targets() == 1
@@ -438,7 +436,7 @@ async def test_active_prober_interval_and_probe_event_emission() -> None:
 
 
 async def test_packet_sniffer_ignores_own_interface_mac() -> None:
-    """El sniffer descarta los paquetes de su propia interfaz (ARP del host, sondeos y barrido)."""
+    """Drop frames emitted by the capture interface itself (host ARP, probes, and sweeps)."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     backends: list[FakeSnifferBackend] = []
 
@@ -471,24 +469,37 @@ async def test_packet_sniffer_ignores_own_interface_mac() -> None:
         psrc="192.168.1.20",
         pdst="192.168.1.10",
     )
+    forged_own_mac = Ether(src="de:ad:be:ef:00:99", dst="ff:ff:ff:ff:ff:ff") / ARP(
+        op=2,
+        hwsrc="aa:bb:cc:00:00:01",
+        psrc="192.168.1.1",
+        pdst="192.168.1.1",
+    )
     backends[0].emit_from_thread(own_request)
+    backends[0].emit_from_thread(forged_own_mac)
     backends[0].emit_from_thread(neighbour_reply)
 
-    # El orden de entrega se conserva: si el paquete propio pasara, llegaría primero.
-    received = await asyncio.wait_for(queue.get(), timeout=1.0)
-    assert received.mac == "aa:bb:cc:dd:ee:20"
+    # Queue delivery preserves order: our own frame is dropped, while a forged ARP claiming our
+    # MAC from a different Ethernet source still reaches `SecurityMonitor`.
+    first = await asyncio.wait_for(queue.get(), timeout=1.0)
+    assert first.mac == "aa:bb:cc:00:00:01"
+    assert first.frame_mac == "de:ad:be:ef:00:99"
+    assert first.arp_mac_mismatch is True
+
+    second = await asyncio.wait_for(queue.get(), timeout=1.0)
+    assert second.mac == "aa:bb:cc:dd:ee:20"
     assert queue.empty()
     await sniffer.stop()
 
-    # Interfaces inexistentes o sin MAC (loopback) no filtran nada.
-    assert _resolve_interface_mac("noexiste0") is None
+    # Nonexistent or MAC-less (loopback) interfaces resolve cleanly to `None`.
+    assert _resolve_interface_mac("nonexistent0") is None
     assert _resolve_interface_mac("lo") is None
-    assert _resolve_interface_ip("noexiste0") is None
+    assert _resolve_interface_ip("nonexistent0") is None
     assert _resolve_interface_ip("lo") is None
 
 
 async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
-    """Barrido suave: lotes de sweep_rate_pps, un lote por periodo como máximo y eventos `probe`."""
+    """Verify soft sweep batching at `sweep_rate_pps`, inter-batch pacing, and `probe` events."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     loop = asyncio.get_running_loop()
     batches: list[tuple[float, list[str]]] = []
@@ -507,13 +518,13 @@ async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
         sweep_batch_period_sec=0.05,
     )
 
-    # Una /29 tiene 6 hosts; con lotes de 4 se envían [.1-.4] y [.5-.6]. Responden dos hosts.
+    # A /29 holds 6 usable hosts; batch size 4 splits into [.1-.4] and [.5-.6], with 2 responders.
     assert await prober.sweep_subnet() == 2
     assert [batch for _started, batch in batches] == [
         ["192.168.50.1", "192.168.50.2", "192.168.50.3", "192.168.50.4"],
         ["192.168.50.5", "192.168.50.6"],
     ]
-    # El segundo lote no sale antes de cumplirse el periodo del primero.
+    # The second batch waits until the pacing period for the first batch elapses.
     assert batches[1][0] - batches[0][0] >= 0.04
 
     events = [queue.get_nowait() for _ in range(queue.qsize())]
@@ -522,8 +533,7 @@ async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
         ("192.168.50.5", "02:11:22:33:44:55", "probe", 5000.0),
     ]
 
-    # Si llega la parada durante el barrido, no sale el siguiente lote: el apagado no espera a
-    # que termine la subred entera.
+    # Stop signal during a sweep halts immediately between batches rather than finishing the subnet.
     stop_event = asyncio.Event()
     stopped_batches: list[list[str]] = []
 
@@ -544,7 +554,7 @@ async def test_soft_sweep_batches_rate_limit_and_probe_events() -> None:
 
 
 async def test_active_prober_run_schedules_soft_sweep() -> None:
-    """`run` barre la subred al arrancar, respeta sweep_enabled y se detiene sin esperar."""
+    """Verify `run()` sweeps at startup, respects `sweep_enabled`, and exits promptly on stop."""
     queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
     swept = asyncio.Event()
     calls = 0
@@ -563,7 +573,7 @@ async def test_active_prober_run_schedules_soft_sweep() -> None:
         sweep_transport=fake_sweep,
     )
     runner = asyncio.create_task(prober.run(stop_event))
-    # Primer barrido inmediato; el siguiente esperaría sweep_interval_sec (600s por defecto).
+    # First sweep runs immediately; the next one would wait `sweep_interval_sec` (600 s default).
     await asyncio.wait_for(swept.wait(), timeout=1.0)
     stop_event.set()
     await asyncio.wait_for(runner, timeout=1.0)
@@ -586,7 +596,7 @@ async def test_active_prober_run_schedules_soft_sweep() -> None:
 def test_arp_sweep_batch_parses_replies_and_survives_missing_interface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """El transporte ARP por defecto filtra respuestas y no tumba el demonio sin interfaz."""
+    """Verify the default ARP sweep filters unexpected replies and survives missing interfaces."""
     captured: dict[str, Any] = {}
 
     def fake_srp(packets: list[Any], **kwargs: Any) -> tuple[list[tuple[Any, Any]], list[Any]]:
@@ -598,13 +608,13 @@ def test_arp_sweep_batch_parses_replies_and_survives_missing_interface(
                 Ether(src="aa:bb:cc:dd:ee:51")
                 / ARP(op=2, hwsrc="AA:BB:CC:DD:EE:51", psrc="192.168.50.1"),
             ),
-            # Respuesta para una IP que no se pidió: se ignora.
+            # Unsolicited reply for an IP outside the requested batch: ignored.
             (
                 packets[1],
                 Ether(src="aa:bb:cc:dd:ee:99")
                 / ARP(op=2, hwsrc="aa:bb:cc:dd:ee:99", psrc="10.0.0.9"),
             ),
-            # Paquete sin capa ARP: se ignora.
+            # Frame lacking an ARP layer: ignored.
             (packets[1], Ether(src="aa:bb:cc:dd:ee:52") / IP(src="192.168.50.2")),
         ]
         return answered, []
@@ -618,11 +628,11 @@ def test_arp_sweep_batch_parses_replies_and_survives_missing_interface(
         ("ff:ff:ff:ff:ff:ff", 1, "192.168.50.2"),
     ]
 
-    # Con una interfaz inexistente Scapy lanza ValueError. Sondeo y barrido deben devolver
-    # "sin respuesta" en lugar de propagar la excepción y detener el demonio.
+    # Scapy raises `ValueError` for a missing interface; both sweep and unicast probe must return
+    # empty/false results rather than propagating the exception and crashing the daemon.
     monkeypatch.undo()
-    assert prober_module._arp_sweep_batch("noexiste0", ["192.168.50.1"], 0.0, 0.1) == []
+    assert prober_module._arp_sweep_batch("nonexistent0", ["192.168.50.1"], 0.0, 0.1) == []
     assert (
-        prober_module._send_udp_and_arp_nudge("noexiste0", "127.0.0.1", "aa:bb:cc:dd:ee:10")
+        prober_module._send_udp_and_arp_nudge("nonexistent0", "127.0.0.1", "aa:bb:cc:dd:ee:10")
         is False
     )

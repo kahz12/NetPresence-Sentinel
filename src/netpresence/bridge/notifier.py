@@ -1,7 +1,7 @@
-"""Notificador out-of-band de alertas mediante la API HTTP de Telegram.
+"""Out-of-band Telegram HTTP alert notifier.
 
-Envía siempre las alertas `CRITICAL` y, además, las de los tipos listados en
-`telegram.notify_event_types`.
+Always delivers `CRITICAL` alerts when enabled, plus any event types listed in
+`telegram.notify_event_types` regardless of severity.
 """
 
 import asyncio
@@ -22,10 +22,10 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
-    """Segundos de espera que pide Telegram en un HTTP 429, o `None` si no los indica.
+    """Extract the wait duration requested by Telegram on HTTP 429, or `None` if absent.
 
-    Se prefiere `parameters.retry_after` del cuerpo JSON; si no viene, se usa la cabecera
-    `Retry-After`.
+    Prefers `parameters.retry_after` from the JSON response body and falls back to the standard
+    `Retry-After` HTTP header.
     """
     try:
         body = response.json()
@@ -48,30 +48,30 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
 
 
 def format_telegram_alert(alert: SecurityAlert) -> str:
-    """Formatea una `SecurityAlert` en HTML seguro para la API de Telegram."""
+    """Format a `SecurityAlert` as escaped HTML for Telegram's `sendMessage` API."""
     utc_time = datetime.fromtimestamp(alert.timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    ip_text = html.escape(alert.ip or "desconocida")
+    ip_text = html.escape(alert.ip or "unknown")
     mac_text = html.escape(alert.mac)
     event_text = html.escape(alert.event_type)
     severity_text = html.escape(alert.severity)
     details_json = html.escape(json.dumps(alert.details, ensure_ascii=False, sort_keys=True))
     return (
         f"<b>[NetPresence Sentinel - {severity_text}]</b>\n"
-        f"<b>Evento:</b> <code>{event_text}</code>\n"
+        f"<b>Event:</b> <code>{event_text}</code>\n"
         f"<b>MAC:</b> <code>{mac_text}</code>\n"
         f"<b>IP:</b> <code>{ip_text}</code>\n"
-        f"<b>Hora:</b> {utc_time}\n"
-        f"<b>Detalles:</b> <pre>{details_json}</pre>"
+        f"<b>Time:</b> {utc_time}\n"
+        f"<b>Details:</b> <pre>{details_json}</pre>"
     )
 
 
 class TelegramNotifier:
-    """Envía alertas por Telegram sin depender de que MQTT o Home Assistant estén activos.
+    """Delivers Telegram alerts independently of MQTT or Home Assistant availability.
 
-    `enqueue_alert` no bloquea: las alertas se envían desde `run`, de modo que un Telegram lento
-    o inalcanzable nunca detiene la máquina de estados ni el resto del demonio. `run` envía como
-    máximo un mensaje cada `min_send_interval_sec` (límite de Telegram por chat) y, ante un
-    HTTP 429, espera el `retry_after` indicado (hasta `max_retry_after_sec`) antes de reintentar.
+    `enqueue_alert` is strictly non-blocking: actual HTTP delivery runs inside `run()` so a slow or
+    unreachable Telegram endpoint never stalls presence evaluation. `run()` paces sends to at most
+    one message per `min_send_interval_sec` (Telegram's per-chat rate limit) and honors HTTP 429
+    `retry_after` hints up to `max_retry_after_sec`.
     """
 
     def __init__(
@@ -109,19 +109,19 @@ class TelegramNotifier:
 
     @property
     def pending_count(self) -> int:
-        """Número de alertas encoladas pendientes de envío."""
+        """Number of queued alerts waiting to be delivered."""
         return self._pending.qsize()
 
     def should_notify(self, alert: SecurityAlert) -> bool:
-        """Indica si la alerta va a Telegram: `CRITICAL` o tipo en `notify_event_types`."""
+        """Return whether `alert` qualifies for Telegram (`CRITICAL` or in `notify_event_types`)."""
         return self._config.enabled and (
             alert.severity == "CRITICAL" or alert.event_type in self._config.notify_event_types
         )
 
     def enqueue_alert(self, alert: SecurityAlert) -> bool:
-        """Encola la alerta para envío en segundo plano si `should_notify` la acepta.
+        """Enqueue `alert` for background delivery if `should_notify` accepts it.
 
-        No bloquea al llamador; retorna `False` si la alerta no va a Telegram o la cola está llena.
+        Never blocks the caller; returns `False` when filtered out or when the queue is full.
         """
         if not self.should_notify(alert):
             return False
@@ -129,7 +129,7 @@ class TelegramNotifier:
             self._pending.put_nowait(alert)
         except asyncio.QueueFull:
             logger.error(
-                "Cola de Telegram llena (%d pendientes); descartando alerta %s (mac=%s)",
+                "Telegram queue full (%d pending); dropping %s alert (mac=%s)",
                 self._pending.qsize(),
                 alert.event_type,
                 alert.mac,
@@ -138,12 +138,12 @@ class TelegramNotifier:
         return True
 
     async def send_alert(self, alert: SecurityAlert) -> bool:
-        """Envía la alerta vía `httpx` si `should_notify` la acepta; retorna si se entregó."""
+        """Deliver `alert` over `httpx` if eligible; return whether delivery succeeded."""
         if not self.should_notify(alert):
-            logger.debug("Alerta %s no configurada para Telegram; omitida", alert.event_type)
+            logger.debug("Alert %s is not configured for Telegram; skipped", alert.event_type)
             return False
 
-        # La URL contiene el token del bot: nunca debe registrarse en logs ni en excepciones.
+        # The endpoint path embeds the bot token; never log the URL or raw exception strings.
         url = f"https://api.telegram.org/bot{self._config.bot_token}/sendMessage"
         payload = {
             "chat_id": self._config.chat_id,
@@ -157,7 +157,7 @@ class TelegramNotifier:
                 response = await self._client.post(url, json=payload)
                 response.raise_for_status()
                 logger.info(
-                    "Alerta %s %s enviada vía Telegram (mac=%s)",
+                    "Sent %s %s alert via Telegram (mac=%s)",
                     alert.severity,
                     alert.event_type,
                     alert.mac,
@@ -168,20 +168,19 @@ class TelegramNotifier:
                 if attempt == 0:
                     delay = self._retry_delay_for(exc)
                     logger.warning(
-                        "Error transitorio enviando alerta Telegram (%s); reintentando en %.1fs",
+                        "Transient failure sending Telegram alert (%s); retrying in %.1fs",
                         reason,
                         delay,
                     )
                     if await self._sleep_unless_stopping(delay):
                         logger.error(
-                            "Apagado en curso: se abandona el reintento de la alerta %s por "
-                            "Telegram",
+                            "Shutdown in progress: abandoning retry for Telegram %s alert",
                             alert.event_type,
                         )
                         return False
                 else:
                     logger.error(
-                        "No se pudo enviar la alerta %s %s por Telegram: %s",
+                        "Failed to deliver %s %s alert via Telegram: %s",
                         alert.severity,
                         alert.event_type,
                         reason,
@@ -189,7 +188,7 @@ class TelegramNotifier:
         return False
 
     def _retry_delay_for(self, exc: BaseException) -> float:
-        """Pausa antes del reintento: el `retry_after` de Telegram en un HTTP 429, si lo hay."""
+        """Compute retry backoff, honoring Telegram's `retry_after` on HTTP 429 responses."""
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
             retry_after = _parse_retry_after(exc.response)
             if retry_after is not None:
@@ -197,7 +196,7 @@ class TelegramNotifier:
         return self._retry_delay_sec
 
     async def _sleep_unless_stopping(self, delay_sec: float) -> bool:
-        """Espera `delay_sec`, o menos si el demonio se detiene; retorna `True` si se detiene."""
+        """Sleep up to `delay_sec`, waking early on shutdown; return `True` if stopping."""
         stop_event = self._stop_event
         if stop_event is None:
             await asyncio.sleep(delay_sec)
@@ -211,12 +210,12 @@ class TelegramNotifier:
         return True
 
     async def flush(self) -> None:
-        """Envía de inmediato todas las alertas encoladas pendientes."""
+        """Immediately deliver all currently queued alerts."""
         while not self._pending.empty():
             await self.send_alert(self._pending.get_nowait())
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Consume la cola de alertas y las envía por Telegram hasta recibir `stop_event`."""
+        """Drain the alert queue and deliver messages to Telegram until `stop_event` is set."""
         self._stop_event = stop_event
         stop_waiter = asyncio.create_task(stop_event.wait())
         try:
@@ -224,14 +223,14 @@ class TelegramNotifier:
                 getter = asyncio.create_task(self._pending.get())
                 await asyncio.wait({getter, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
                 if not getter.done():
-                    # Cancelar `Queue.get` antes de que entregue el elemento lo deja en la cola.
+                    # Cancelling `Queue.get()` before it completes leaves any pending item intact.
                     getter.cancel()
                     await asyncio.wait({getter})
                 if getter.cancelled():
                     continue
                 await self.send_alert(getter.result())
-                # Telegram admite ~1 mensaje/s por chat: en ráfagas (p. ej. NEW_DEVICE en el
-                # primer arranque) se espera entre envíos para no recibir HTTP 429.
+                # Telegram allows roughly 1 message/s per chat; pacing bursts (such as initial
+                # `NEW_DEVICE` discovery on first startup) avoids hitting HTTP 429 throttling.
                 if await self._sleep_unless_stopping(self._min_send_interval_sec):
                     break
         finally:
@@ -247,15 +246,15 @@ class TelegramNotifier:
             async with asyncio.timeout(self._shutdown_flush_sec):
                 await self.flush()
         except TimeoutError:
-            # Se suma 1 porque `flush` ya extrajo de `_pending` la alerta cuyo envío en curso
-            # quedó interrumpido al vencer `shutdown_flush_sec`.
+            # Add 1 because `flush()` already popped the in-flight alert from `_pending` when
+            # `shutdown_flush_sec` expired.
             logger.error(
-                "Apagado: %d alertas no se pudieron enviar por Telegram a tiempo",
+                "Shutdown timeout: %d Telegram alerts could not be delivered in time",
                 self._pending.qsize() + 1,
             )
 
     async def close(self) -> None:
-        """Libera el cliente HTTP asíncrono subyacente."""
+        """Close the underlying asynchronous HTTP client."""
         if not self._closed:
             await self._client.aclose()
             self._closed = True

@@ -1,4 +1,4 @@
-"""Esquemas Pydantic v2 de configuración fail-fast para NetPresence Sentinel."""
+"""Fail-fast Pydantic v2 configuration schemas and YAML loader for NetPresence Sentinel."""
 
 import ipaddress
 import re
@@ -17,37 +17,37 @@ from netpresence.models import (
 )
 
 SLUG_REGEX = re.compile(r"^[a-z0-9_]+$")
-# Límite superior del barrido ARP, equivalente a una subred /22. A la tasa por defecto (10
-# solicitudes/s) recorrerla lleva casi dos minutos; con subredes mayores el barrido ocuparía buena
-# parte de `sweep_interval_sec` y mantendría un goteo casi continuo de broadcast en la LAN.
+# Upper bound for soft ARP sweeps, matching a /22 subnet. At the default 10 requests/s rate,
+# sweeping 1,024 hosts takes nearly two minutes; larger subnets would spend most of
+# `sweep_interval_sec` emitting near-continuous broadcast traffic across the LAN.
 MAX_SWEEP_HOSTS = 1024
 
-# Configuración común de los esquemas Pydantic. `hide_input_in_errors` impide que `ValidationError`
-# cite el valor rechazado (`input_value=...`), evitando que contraseñas o tokens de config.yaml
-# terminen expuestos en journald o docker logs cuando falla la validación al arrancar.
+# Shared Pydantic schema settings. `hide_input_in_errors` keeps `ValidationError` from echoing the
+# rejected value (`input_value=...`), preventing passwords or tokens from leaking into journald or
+# Docker logs if startup validation rejects a field.
 _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 def _validate_non_empty_str(value: str, field_name: str) -> str:
     cleaned = value.strip()
     if not cleaned:
-        raise ValueError(f"{field_name} no puede estar vacío")
+        raise ValueError(f"{field_name} cannot be empty")
     return cleaned
 
 
 def _validate_mqtt_prefix(value: str, field_name: str) -> str:
-    # Se recortan barras externas para evitar niveles vacíos (`//`) al construir subtópicos y se
-    # rechazan comodines MQTT, ya que estos prefijos se usan para publicar mensajes.
+    # Strip outer slashes so joining subtopics never produces empty hierarchy levels (`//`), and
+    # reject MQTT wildcards because these prefixes are used exclusively for publishing.
     cleaned = value.strip().strip("/")
     if not cleaned:
-        raise ValueError(f"{field_name} no puede estar vacío")
+        raise ValueError(f"{field_name} cannot be empty")
     if "+" in cleaned or "#" in cleaned:
-        raise ValueError(f"{field_name} no puede contener comodines MQTT ('+' o '#')")
+        raise ValueError(f"{field_name} cannot contain MQTT wildcards ('+' or '#')")
     return cleaned
 
 
 class DeviceConfig(BaseModel):
-    """Definición de un dispositivo conocido en config.yaml."""
+    """Definition of a known device declared in `config.yaml`."""
 
     model_config = _MODEL_CONFIG
 
@@ -75,7 +75,9 @@ class DeviceConfig(BaseModel):
     def _validate_slug(cls, value: str) -> str:
         cleaned = value.strip()
         if not SLUG_REGEX.fullmatch(cleaned):
-            raise ValueError(f"Slug inválido {value!r}: solo se permiten minúsculas, dígitos y '_'")
+            raise ValueError(
+                f"Invalid slug {value!r}: only lowercase letters, digits, and '_' are allowed"
+            )
         return cleaned
 
     @field_validator("name")
@@ -85,7 +87,7 @@ class DeviceConfig(BaseModel):
 
 
 class NetworkConfig(BaseModel):
-    """Parámetros de red local y captura pasiva BPF."""
+    """Local network parameters and passive BPF packet capture settings."""
 
     model_config = _MODEL_CONFIG
 
@@ -106,8 +108,8 @@ class NetworkConfig(BaseModel):
     @field_validator("subnet")
     @classmethod
     def _validate_subnet(cls, value: str) -> str:
-        # `strict=False` normaliza direcciones con bits de host activos (p. ej. 192.168.1.7/24)
-        # a la dirección de red canónica (192.168.1.0/24).
+        # `strict=False` normalizes host-bit inputs (for example `192.168.1.7/24`) down to their
+        # canonical network address (`192.168.1.0/24`).
         return str(ipaddress.IPv4Network(value.strip(), strict=False))
 
     @field_validator("gateway_ip")
@@ -135,13 +137,13 @@ class NetworkConfig(BaseModel):
         subnet = ipaddress.IPv4Network(self.subnet)
         if ipaddress.IPv4Address(self.gateway_ip) not in subnet:
             raise ValueError(
-                f"network.gateway_ip {self.gateway_ip} no pertenece a network.subnet {self.subnet}"
+                f"network.gateway_ip {self.gateway_ip} is not within network.subnet {self.subnet}"
             )
         return self
 
 
 class PresenceConfig(BaseModel):
-    """Umbrales de histéresis y sondeo activo para la FSM de presencia."""
+    """Hysteresis timing thresholds and active probing settings for the presence FSM."""
 
     model_config = _MODEL_CONFIG
 
@@ -155,16 +157,17 @@ class PresenceConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_probe_vs_grace(self) -> Self:
-        # Garantiza al menos un ciclo de sondeo activo durante GRACE antes de declarar AWAY.
+        # Ensure every device receives at least one active unicast probe cycle during GRACE before
+        # transitioning to AWAY.
         if self.probe_interval_sec >= self.default_grace_period_sec:
-            raise ValueError("probe_interval_sec debe ser menor que default_grace_period_sec")
+            raise ValueError("probe_interval_sec must be less than default_grace_period_sec")
         if self.probe_interval_sec >= self.iot_grace_period_sec:
-            raise ValueError("probe_interval_sec debe ser menor que iot_grace_period_sec")
+            raise ValueError("probe_interval_sec must be less than iot_grace_period_sec")
         return self
 
 
 class StorageConfig(BaseModel):
-    """Ubicación y política de retención de la base de datos SQLite en modo WAL."""
+    """Location and retention policy for the WAL-mode SQLite database."""
 
     model_config = _MODEL_CONFIG
 
@@ -174,7 +177,7 @@ class StorageConfig(BaseModel):
 
 
 class MqttConfig(BaseModel):
-    """Conexión MQTT y prefijos de Home Assistant Auto-Discovery."""
+    """MQTT broker connection parameters and Home Assistant Auto-Discovery prefixes."""
 
     model_config = _MODEL_CONFIG
 
@@ -205,8 +208,8 @@ class MqttConfig(BaseModel):
     @field_validator("ca_cert", mode="before")
     @classmethod
     def _normalize_ca_cert(cls, value: object) -> object:
-        # `Path("")` equivale a `Path(".")` (el directorio actual), así que una cadena vacía en
-        # YAML debe convertirse en `None` antes de que Pydantic la transforme en `Path`.
+        # `Path("")` resolves to `Path(".")` (the current working directory), so blank YAML strings
+        # must be normalized to `None` before Pydantic coerces them into `Path`.
         if isinstance(value, str):
             cleaned = value.strip()
             return cleaned or None
@@ -225,37 +228,39 @@ class MqttConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_reconnect_bounds(self) -> Self:
         if self.reconnect_max_sec < self.reconnect_initial_sec:
-            raise ValueError("reconnect_max_sec debe ser mayor o igual que reconnect_initial_sec")
+            raise ValueError(
+                "reconnect_max_sec must be greater than or equal to reconnect_initial_sec"
+            )
         return self
 
     @model_validator(mode="after")
     def _validate_tls_settings(self) -> Self:
-        # Valida el PEM al arrancar para fallar de inmediato ante rutas ausentes, permisos de
-        # lectura insuficientes o archivos corruptos en vez de entrar en bucle de reconexión.
-        # `from None` impide que la cadena de excepciones cite contenido del archivo en los logs.
+        # Parse the CA bundle at startup so missing files, unreadable permissions, or malformed PEM
+        # content fail immediately rather than spinning in the MQTT reconnect loop. Using
+        # `from None` prevents chained SSL/OS exceptions from quoting file contents into logs.
         if self.tls_enabled and self.ca_cert is not None:
             if not self.ca_cert.is_file():
-                raise ValueError(f"mqtt.ca_cert no existe o no es un archivo: {self.ca_cert}")
+                raise ValueError(f"mqtt.ca_cert does not exist or is not a file: {self.ca_cert}")
             try:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 ctx.load_verify_locations(cafile=self.ca_cert)
             except ssl.SSLError as exc:
                 raise ValueError(
-                    f"mqtt.ca_cert no contiene un certificado CA PEM válido ({self.ca_cert}): "
-                    f"{exc.reason or 'formato inválido'}"
+                    f"mqtt.ca_cert does not contain a valid CA PEM certificate ({self.ca_cert}): "
+                    f"{exc.reason or 'invalid format'}"
                 ) from None
             except OSError as exc:
                 raise ValueError(
-                    f"No se puede leer mqtt.ca_cert ({self.ca_cert}): {exc.strerror or exc}"
+                    f"Cannot read mqtt.ca_cert ({self.ca_cert}): {exc.strerror or exc}"
                 ) from None
         return self
 
 
 class TelegramConfig(BaseModel):
-    """Configuración del canal de alertas out-of-band vía Telegram.
+    """Out-of-band Telegram alert delivery settings.
 
-    Las alertas `CRITICAL` se envían siempre; `notify_event_types` añade tipos de alerta que
-    también se envían sea cual sea su severidad (p. ej. `NEW_DEVICE`, que es `WARNING`).
+    `CRITICAL` alerts are always delivered when enabled; `notify_event_types` opts additional event
+    types into Telegram regardless of severity (for example `NEW_DEVICE`, which is `WARNING`).
     """
 
     model_config = _MODEL_CONFIG
@@ -268,8 +273,8 @@ class TelegramConfig(BaseModel):
     @field_validator("chat_id", mode="before")
     @classmethod
     def _chat_id_as_text(cls, value: object) -> object:
-        # `getUpdates` devuelve el chat_id como número y PyYAML lo parsea como `int` si se omite
-        # entrecomillarlo. Se excluye `bool` explícitamente porque hereda de `int` en Python.
+        # Telegram's `getUpdates` returns numeric chat IDs and PyYAML parses unquoted numbers as
+        # `int`. Exclude `bool` explicitly because `bool` subclasses `int` in Python.
         if isinstance(value, int) and not isinstance(value, bool):
             return str(value)
         return value
@@ -286,14 +291,14 @@ class TelegramConfig(BaseModel):
     def _validate_enabled_credentials(self) -> Self:
         if self.enabled:
             if not self.bot_token.strip():
-                raise ValueError("telegram.bot_token es obligatorio cuando telegram.enabled=true")
+                raise ValueError("telegram.bot_token is required when telegram.enabled=true")
             if not self.chat_id.strip():
-                raise ValueError("telegram.chat_id es obligatorio cuando telegram.enabled=true")
+                raise ValueError("telegram.chat_id is required when telegram.enabled=true")
         return self
 
 
 class SecurityConfig(BaseModel):
-    """Reglas de vigilancia defensiva y detección de deriva de puertos en IoT."""
+    """Defensive LAN monitoring rules and IoT TCP port-drift audit parameters."""
 
     model_config = _MODEL_CONFIG
 
@@ -315,12 +320,12 @@ class SecurityConfig(BaseModel):
     def _validate_ports(cls, value: tuple[int, ...]) -> tuple[int, ...]:
         for port in value:
             if not (1 <= port <= 65535):
-                raise ValueError(f"Puerto inválido en monitored_iot_ports: {port}")
+                raise ValueError(f"Invalid port in monitored_iot_ports: {port}")
         return value
 
 
 class DnsConfig(BaseModel):
-    """Configuración del conector opcional de correlación DNS (AdGuard Home / Pi-hole)."""
+    """Optional DNS correlation connector settings (AdGuard Home / Pi-hole)."""
 
     model_config = _MODEL_CONFIG
 
@@ -352,7 +357,7 @@ class DnsConfig(BaseModel):
     def _validate_base_url(cls, value: str) -> str:
         cleaned = value.strip().rstrip("/")
         if not cleaned.startswith(("http://", "https://")):
-            raise ValueError("dns.base_url debe iniciar con 'http://' o 'https://'")
+            raise ValueError("dns.base_url must start with 'http://' or 'https://'")
         return cleaned
 
     @field_validator("ignored_suffixes", "suspicious_suffixes")
@@ -369,12 +374,12 @@ class DnsConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_enabled_auth(self) -> Self:
         if self.enabled and self.username is not None and not self.username.strip():
-            raise ValueError("dns.username no puede estar vacío si se especifica")
+            raise ValueError("dns.username cannot be empty when specified")
         return self
 
 
 class AppConfig(BaseModel):
-    """Configuración raíz validada de NetPresence Sentinel."""
+    """Validated root configuration model for NetPresence Sentinel."""
 
     model_config = _MODEL_CONFIG
 
@@ -393,18 +398,18 @@ class AppConfig(BaseModel):
         seen_slugs: set[str] = set()
         for device in self.devices:
             if device.mac in seen_macs:
-                raise ValueError(f"Dirección MAC duplicada en devices: {device.mac}")
+                raise ValueError(f"Duplicate MAC address in devices: {device.mac}")
             seen_macs.add(device.mac)
             if device.slug in seen_slugs:
-                raise ValueError(f"Slug duplicado en devices: {device.slug}")
+                raise ValueError(f"Duplicate slug in devices: {device.slug}")
             seen_slugs.add(device.slug)
         return self
 
     @model_validator(mode="after")
     def _validate_static_ips(self) -> Self:
-        # Una IP fija mal escrita no produciría ningún síntoma: el dispositivo quedaría sin
-        # protección en silencio. Por eso se exige que pertenezca a la subred y que cada IP tenga
-        # un único dueño, incluido el gateway.
+        # A mistyped `static_ip` would fail silently at runtime by leaving the device unprotected.
+        # Require every static IP to lie inside `network.subnet` and belong to a single owner,
+        # remaining consistent with `network.gateway_mac` when it matches the gateway address.
         subnet = ipaddress.IPv4Network(self.network.subnet)
         owners: dict[str, str] = {}
         for device in self.devices:
@@ -412,13 +417,13 @@ class AppConfig(BaseModel):
                 continue
             if ipaddress.IPv4Address(device.static_ip) not in subnet:
                 raise ValueError(
-                    f"static_ip {device.static_ip} de '{device.slug}' no pertenece a "
+                    f"static_ip {device.static_ip} for '{device.slug}' is not within "
                     f"network.subnet {self.network.subnet}"
                 )
             if device.static_ip in owners:
                 raise ValueError(
-                    f"static_ip {device.static_ip} repetida en '{owners[device.static_ip]}' y "
-                    f"'{device.slug}'"
+                    f"static_ip {device.static_ip} is duplicated in "
+                    f"'{owners[device.static_ip]}' and '{device.slug}'"
                 )
             if (
                 device.static_ip == self.network.gateway_ip
@@ -426,21 +431,21 @@ class AppConfig(BaseModel):
                 and device.mac != self.network.gateway_mac
             ):
                 raise ValueError(
-                    f"static_ip {device.static_ip} de '{device.slug}' es network.gateway_ip, pero "
-                    "su MAC no coincide con network.gateway_mac"
+                    f"static_ip {device.static_ip} for '{device.slug}' matches "
+                    "network.gateway_ip, but its MAC does not match network.gateway_mac"
                 )
             owners[device.static_ip] = device.slug
         return self
 
     @model_validator(mode="after")
     def _validate_device_grace_periods(self) -> Self:
-        # Garantiza al menos un ciclo de sondeo activo en GRACE también para overrides por equipo.
+        # Ensure per-device grace overrides also leave room for at least one active probe cycle.
         probe_interval = self.presence.probe_interval_sec
         for device in self.devices:
             if device.grace_period_sec is not None and device.grace_period_sec <= probe_interval:
                 raise ValueError(
-                    f"grace_period_sec de '{device.slug}' ({device.grace_period_sec}s) debe ser "
-                    f"mayor que presence.probe_interval_sec ({probe_interval}s)"
+                    f"grace_period_sec for '{device.slug}' ({device.grace_period_sec}s) must be "
+                    f"greater than presence.probe_interval_sec ({probe_interval}s)"
                 )
         return self
 
@@ -450,46 +455,46 @@ class AppConfig(BaseModel):
             hosts = ipaddress.IPv4Network(self.network.subnet).num_addresses - 2
             if hosts > MAX_SWEEP_HOSTS:
                 raise ValueError(
-                    f"network.subnet {self.network.subnet} tiene {hosts} hosts: el barrido suave "
-                    f"admite como máximo {MAX_SWEEP_HOSTS}. Usa una subred más pequeña o "
+                    f"network.subnet {self.network.subnet} has {hosts} hosts: soft sweep supports "
+                    f"at most {MAX_SWEEP_HOSTS}. Use a smaller subnet or set "
                     "presence.sweep_enabled: false"
                 )
         return self
 
 
 def _describe_yaml_error(path: Path, exc: yaml.YAMLError) -> str:
-    """Formatea un fallo de sintaxis YAML indicando solo línea y columna, sin citar el archivo.
+    """Format a YAML syntax failure with line and column only, never quoting file contents.
 
-    El mensaje estándar de PyYAML incluye un fragmento de la línea afectada. Aquí solo se usan el
-    motivo sintáctico y las marcas de posición (que PyYAML indexa desde 0).
+    PyYAML's default exception string embeds a snippet of the offending line, which may contain a
+    password or bot token. Extract only the parser reason and 0-indexed position marks instead.
     """
     if not isinstance(exc, yaml.MarkedYAMLError):
-        return f"YAML inválido en {path}"
+        return f"Invalid YAML in {path}"
     parts: list[str] = []
     if exc.context and exc.context_mark is not None:
         mark = exc.context_mark
-        parts.append(f"{exc.context} (línea {mark.line + 1}, columna {mark.column + 1})")
+        parts.append(f"{exc.context} (line {mark.line + 1}, column {mark.column + 1})")
     if exc.problem_mark is not None:
         mark = exc.problem_mark
-        problem = exc.problem or "error de sintaxis"
-        parts.append(f"{problem} (línea {mark.line + 1}, columna {mark.column + 1})")
-    return f"YAML inválido en {path}: " + "; ".join(parts) if parts else f"YAML inválido en {path}"
+        problem = exc.problem or "syntax error"
+        parts.append(f"{problem} (line {mark.line + 1}, column {mark.column + 1})")
+    return f"Invalid YAML in {path}: " + "; ".join(parts) if parts else f"Invalid YAML in {path}"
 
 
 def load_config(path: Path) -> AppConfig:
-    """Carga y valida un archivo YAML de configuración de forma fail-fast."""
+    """Load and validate a YAML configuration file with fail-fast semantics."""
     if not path.is_file():
-        raise FileNotFoundError(f"Archivo de configuración no encontrado: {path}")
+        raise FileNotFoundError(f"Configuration file not found: {path}")
 
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
-        # `from None` suprime la cadena de excepciones: la excepción original de PyYAML cita el
-        # fragmento textual de la línea inválida, que puede incluir una contraseña o token.
+        # `from None` suppresses the original PyYAML exception chain so raw line snippets that may
+        # include secrets are never surfaced in tracebacks or service logs.
         raise ValueError(_describe_yaml_error(path, exc)) from None
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
-        raise ValueError("El archivo YAML de configuración debe contener un mapeo en la raíz")
+        raise ValueError("Configuration YAML file must contain a mapping at the root")
 
     return AppConfig.model_validate(raw)

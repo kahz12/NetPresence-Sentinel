@@ -1,4 +1,4 @@
-"""Contratos de datos inmutables del dominio de NetPresence Sentinel."""
+"""Immutable domain data contracts shared across NetPresence Sentinel."""
 
 import re
 from dataclasses import dataclass
@@ -6,8 +6,8 @@ from enum import StrEnum
 from typing import Any, Literal
 
 EventSource = Literal["arp", "dhcp", "mdns", "probe"]
-# `ConfiguredDeviceRole` restringe los roles admisibles en config.yaml. `DeviceRole` añade
-# `untrusted`, asignado exclusivamente en tiempo de ejecución a MACs desconocidas o retiradas.
+# `ConfiguredDeviceRole` restricts the roles accepted in `config.yaml`. `DeviceRole` extends it
+# with `untrusted`, which is assigned solely at runtime to unknown or retired MAC addresses.
 ConfiguredDeviceRole = Literal["person", "iot", "infra"]
 DeviceRole = Literal["person", "iot", "infra", "untrusted"]
 AlertSeverity = Literal["INFO", "WARNING", "CRITICAL"]
@@ -23,34 +23,37 @@ SecurityEventType = Literal[
 ]
 
 MAC_REGEX = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+# Second hex nibble of the first octet where bit 1 (Locally Administered, 0x02) is set and
+# bit 0 (multicast, 0x01) is clear.
 _LOCAL_ADMIN_HEX_NIBBLES = frozenset({"2", "6", "a", "e"})
 
 
 def normalize_mac(mac: str) -> str:
-    """Normaliza una dirección MAC al formato canónico en minúsculas `aa:bb:cc:dd:ee:ff`."""
+    """Normalize a MAC address to canonical lowercase colon-separated `aa:bb:cc:dd:ee:ff`."""
     normalized = mac.strip().replace("-", ":").lower()
     if not MAC_REGEX.fullmatch(normalized):
-        raise ValueError(f"Dirección MAC inválida: {mac!r}")
+        raise ValueError(f"Invalid MAC address: {mac!r}")
     return normalized
 
 
 def is_randomized_mac(mac: str) -> bool:
-    """Indica si la MAC es aleatoria (privada), como las que usan Android, iOS y Windows.
+    """Return whether `mac` is a locally administered (private/randomized) unicast address.
 
-    Estas MACs tienen activo el bit Locally Administered (0x02 del primer octeto) e inactivo el bit
-    multicast (0x01), así que el segundo dígito hexadecimal es 2, 6, a o e. No tienen fabricante
-    registrado y suelen ser estables por red Wi-Fi, pero distintas entre redes.
+    Modern mobile and desktop OSes set the Locally Administered bit (0x02) and clear the multicast
+    bit (0x01) on the first octet, leaving the second hex nibble in `{2, 6, a, e}`. These addresses
+    have no IEEE-registered manufacturer and are typically stable per SSID but differ across
+    networks.
     """
     normalized = normalize_mac(mac)
     return normalized[1] in _LOCAL_ADMIN_HEX_NIBBLES
 
 
 class PresenceState(StrEnum):
-    """Estados de presencia de un dispositivo en la máquina de estados finitos.
+    """Finite-state machine states representing a device's LAN presence.
 
-    `HOME` indica actividad reciente; `GRACE` actúa como amortiguador silencioso ante el ahorro de
-    energía Wi-Fi mientras se sondea por unicast sin cambiar el estado expuesto a Home Assistant;
-    `AWAY` confirma la ausencia una vez agotada la ventana de gracia sin respuesta.
+    `HOME` denotes recent traffic; `GRACE` acts as a silent hysteresis buffer against mobile Wi-Fi
+    power saving while active unicast probes run without flipping Home Assistant state; `AWAY`
+    confirms absence once the grace window elapses with no response.
     """
 
     HOME = "HOME"
@@ -60,10 +63,11 @@ class PresenceState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class NetworkEvent:
-    """Evento de red inmutable emitido por el sniffer o el prober hacia event_queue.
+    """Immutable network observation produced by the sniffer or prober for `event_queue`.
 
-    `mac` identifica al dispositivo. En ARP es la MAC que declara el propio mensaje (`hwsrc`), y
-    `frame_mac` conserva la de origen de la trama Ethernet que lo transportó.
+    `mac` identifies the logical host. For ARP packets it carries the sender hardware address from
+    the ARP payload (`hwsrc`), while `frame_mac` preserves the outer Ethernet source address so
+    security rules can compare L2 headers against ARP claims.
     """
 
     timestamp: float
@@ -76,29 +80,29 @@ class NetworkEvent:
     monotonic_ts: float | None = None
 
     def __post_init__(self) -> None:
-        # En dataclasses congeladas (`frozen=True`), `object.__setattr__` permite canonicalizar
-        # campos al construir la instancia sin perder inmutabilidad entre hilos y corrutinas.
+        # `object.__setattr__` canonicalizes fields during construction of a frozen dataclass while
+        # preserving immutability once handed across threads and asyncio coroutines.
         object.__setattr__(self, "mac", normalize_mac(self.mac))
         if self.frame_mac is not None:
             object.__setattr__(self, "frame_mac", normalize_mac(self.frame_mac))
 
     @property
     def arp_mac_mismatch(self) -> bool:
-        """Indica si un ARP declara una MAC distinta de la que envió la trama.
+        """Return whether an ARP packet declares a different MAC than its Ethernet frame source.
 
-        Una pila de red normal escribe la misma en ambos sitios. Difieren en paquetes construidos a
-        mano y en algunos repetidores Wi-Fi que reescriben solo la cabecera Ethernet.
+        Standard network stacks write the same address in both places. Mismatches occur in crafted
+        ARP packets and in certain Wi-Fi repeaters that rewrite only the Ethernet header.
         """
         return self.source == "arp" and self.frame_mac is not None and self.frame_mac != self.mac
 
     def is_forged_arp(self, arp_proxy_macs: frozenset[str] = frozenset()) -> bool:
-        """Indica si el ARP tiene MAC incoherente y su emisor L2 no es un proxy autorizado."""
+        """Return whether an ARP frame has a MAC mismatch from an unauthorized L2 sender."""
         return self.arp_mac_mismatch and self.frame_mac not in arp_proxy_macs
 
 
 @dataclass(frozen=True, slots=True)
 class SecurityAlert:
-    """Alerta de seguridad inmutable emitida por SecurityMonitor."""
+    """Immutable security alert emitted by `SecurityMonitor`."""
 
     severity: AlertSeverity
     event_type: SecurityEventType
@@ -113,7 +117,7 @@ class SecurityAlert:
 
 @dataclass(frozen=True, slots=True)
 class StateTransition:
-    """Transición de estado emitida por StateEngine al cambiar la presencia."""
+    """Immutable presence state transition emitted by `StateEngine`."""
 
     mac: str
     slug: str
@@ -129,10 +133,10 @@ class StateTransition:
 
 @dataclass(frozen=True, slots=True)
 class MetricsSummary:
-    """Resumen inmutable de métricas de presencia publicado en `metrics/summary`.
+    """Immutable online-device summary published to `metrics/summary`.
 
-    Contabiliza como conectados tanto los dispositivos en `HOME` como en `GRACE` para evitar
-    oscilaciones artificiales en Home Assistant durante ciclos transitorios de ahorro de energía.
+    Devices in both `HOME` and `GRACE` count as online so Home Assistant metrics stay stable across
+    transient Wi-Fi power-saving cycles.
     """
 
     online_total: int = 0
@@ -142,7 +146,7 @@ class MetricsSummary:
     untrusted_online: int = 0
 
     def to_dict(self) -> dict[str, int]:
-        """Convierte las métricas a un diccionario serializable como JSON."""
+        """Serialize the summary into a JSON-compatible dictionary."""
         return {
             "online_total": self.online_total,
             "persons_home": self.persons_home,
@@ -154,7 +158,7 @@ class MetricsSummary:
 
 @dataclass(frozen=True, slots=True)
 class DeviceRecord:
-    """Instantánea inmutable de un dispositivo persistido en SQLite."""
+    """Immutable snapshot of a device row persisted in SQLite."""
 
     mac: str
     slug: str | None
@@ -174,7 +178,7 @@ class DeviceRecord:
 
 @dataclass(frozen=True, slots=True)
 class GraceTarget:
-    """Objetivo en ventana GRACE elegible para sondeo activo unicast."""
+    """Known device currently in `GRACE` eligible for active unicast probing."""
 
     mac: str
     ip: str
@@ -186,9 +190,10 @@ class GraceTarget:
 
 @dataclass(frozen=True, slots=True)
 class IotScanTarget:
-    """Dispositivo IoT en línea (HOME o GRACE) con IP conocida.
+    """Online IoT device (`HOME` or `GRACE`) with a known IPv4 address.
 
-    El escaneo de port drift solo usa los que están en HOME; la correlación DNS usa ambos.
+    Port-drift audits inspect only `HOME` devices to avoid building empty baselines while asleep;
+    DNS correlation matches both `HOME` and `GRACE`.
     """
 
     mac: str
@@ -202,10 +207,11 @@ class IotScanTarget:
 
 @dataclass(frozen=True, slots=True)
 class DnsQueryEntry:
-    """Consulta DNS inmutable obtenida desde AdGuard Home o Pi-hole."""
+    """Immutable DNS query entry fetched from AdGuard Home or Pi-hole."""
 
     timestamp: float
     client_ip: str
     domain: str
     query_type: str = "A"
     blocked: bool = False
+    monotonic_ts: float | None = None

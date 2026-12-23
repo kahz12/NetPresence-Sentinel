@@ -1,4 +1,4 @@
-# Entornos virtuales y artefactos locales
+# Virtual environments and local Python artifacts
 .venv/
 venv/
 **/__pycache__/
@@ -8,7 +8,7 @@ venv/
 dist/
 build/
 
-# Cachés de herramientas, entornos de desarrollo y control de versiones
+# Tool caches, editor configuration, and version control metadata
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -22,10 +22,10 @@ build/
 .gemini/
 .aider*
 
-# Pruebas, secretos locales, certificados, capturas LAN y base de datos en ejecución. La imagen
-# solo copia `pyproject.toml`, `README.md` y `src/`; estas reglas evitan además que ningún archivo
-# sensible entre al contexto de build. En `.dockerignore` un patrón sin `**/` solo afecta a la raíz
-# del contexto, por eso los archivos sensibles llevan `**/` y cubren también cualquier subdirectorio.
+# Tests, local secrets, certificates, LAN captures, and runtime databases. The Dockerfile copies
+# only `pyproject.toml`, `README.md`, and `src/`; these rules additionally guarantee no sensitive
+# file ever enters the Docker build context. In `.dockerignore`, patterns without `**/` match only
+# the context root, so sensitive entries use `**/` to cover nested directories as well.
 tests/
 **/config.yaml
 **/config.yml

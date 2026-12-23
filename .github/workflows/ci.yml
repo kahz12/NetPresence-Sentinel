@@ -1,16 +1,16 @@
 name: CI
 
-# Permisos mínimos por defecto: el flujo solo necesita leer el código del repositorio.
+# Least-privilege default token scope: the workflow only needs read access to repository contents.
 permissions:
   contents: read
 
-# El repositorio utiliza objetos Git SHA-256 (`extensions.objectformat = sha256`), de modo que
-# cualquier inicialización auxiliar de Git en el runner mantiene el mismo formato de 64 dígitos.
+# The repository uses SHA-256 Git objects (`extensions.objectformat = sha256`), so auxiliary Git
+# operations on the runner stay aligned with the 64-hex-digit object format.
 env:
   GIT_DEFAULT_HASH: sha256
 
-# Cancela ejecuciones anteriores en ramas de trabajo o pull requests cuando llega un nuevo commit,
-# pero deja terminar las ejecuciones sobre `main` para conservar un historial completo.
+# Cancel superseded runs on feature branches and pull requests while letting runs on `main`
+# finish cleanly to preserve a complete commit verification history.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -26,7 +26,7 @@ on:
 
 jobs:
   quality:
-    name: Calidad y pruebas (Python ${{ matrix.python-version }})
+    name: Quality & tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -38,51 +38,51 @@ jobs:
           - "3.14"
 
     steps:
-      - name: Descargar repositorio
+      - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configurar Python ${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Instalar paquete y herramientas de desarrollo
+      - name: Install package and dev tools
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Verificar estilo y formato con Ruff
+      - name: Check lint and formatting with Ruff
         run: |
           ruff check .
           ruff format --check .
 
-      - name: Verificar tipado estricto con Mypy
+      - name: Run strict type check with Mypy
         run: mypy
 
-      - name: Ejecutar suite de pruebas con Pytest y cobertura
+      - name: Run test suite with Pytest and coverage
         run: pytest -v --cov=netpresence --cov-report=term-missing
 
-      - name: Validar plantilla de configuración con el CLI
+      - name: Validate configuration template via CLI
         run: netpresence --config config.example.yaml --check-config
 
   docker:
-    name: Imagen Docker y endurecimiento
+    name: Docker image & hardening
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
-      - name: Descargar repositorio
+      - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Validar manifiesto Docker Compose
+      - name: Validate Docker Compose manifest
         run: docker compose -f deploy/docker-compose.yml config -q
 
-      - name: Configurar Docker Buildx
+      - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Construir imagen Docker
+      - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -93,7 +93,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verificar descenso de privilegios, CLI y healthcheck en contenedor endurecido
+      - name: Verify privilege drop, CLI, and healthcheck in hardened container
         shell: bash
         run: |
           common_flags=(
@@ -111,7 +111,7 @@ jobs:
 
           uid_gid="$(docker run "${common_flags[@]}" netpresence-sentinel:ci \
             python3 -c 'import os; print(f"{os.getuid()}:{os.getgid()}")')"
-          echo "UID:GID efectivo en contenedor: ${uid_gid}"
+          echo "Effective container UID:GID: ${uid_gid}"
           test "$uid_gid" = "1000:1000"
 
           docker run "${common_flags[@]}" \

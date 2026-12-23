@@ -1,4 +1,4 @@
-"""Coherencia de la documentación: sin emojis, guías espejo, claves completas y enlaces vivos."""
+"""Documentation integrity tests: no emojis, mirrored guides, full key coverage, live links."""
 
 import re
 import unicodedata
@@ -12,9 +12,9 @@ from netpresence.config import AppConfig, DeviceConfig
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE_ES = ROOT / "docs" / "guia-de-uso.md"
 GUIDE_EN = ROOT / "docs" / "user-guide.md"
-DOCUMENTS = (ROOT / "README.md", GUIDE_ES, GUIDE_EN)
+DOCUMENTS = (ROOT / "README.md", ROOT / "README.es.md", GUIDE_ES, GUIDE_EN)
 
-# Se permiten únicamente signos de apertura españoles fuera de ASCII y letras Unicode.
+# Only Spanish inverted punctuation (`¿`, `¡`) and Unicode letters are permitted outside ASCII.
 _ALLOWED_NON_LETTERS = frozenset("¿¡")
 _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
@@ -27,20 +27,20 @@ def _read(path: Path) -> str:
 
 
 def _github_anchor(heading: str) -> str:
-    """Reproduce el ancla que GitHub genera para un encabezado Markdown."""
+    """Reproduce GitHub's Markdown heading anchor slug generation."""
     text = heading.strip().lower().replace("`", "")
     text = re.sub(r"[^\w\- ]", "", text)
     return text.replace(" ", "-")
 
 
 def _anchors(path: Path) -> set[str]:
-    """Extrae las anclas de encabezados ignorando líneas `#` dentro de bloques de código."""
+    """Extract heading anchors while stripping `#` lines inside fenced code blocks."""
     text = _FENCE_RE.sub("", _read(path))
     return {_github_anchor(match.group(2)) for match in _HEADING_RE.finditer(text)}
 
 
 def _config_keys() -> list[str]:
-    """Todas las claves de config.yaml en notación `seccion.clave` y `devices[].clave`."""
+    """Return every `config.yaml` key in `section.key` and `devices[].key` notation."""
     keys: list[str] = []
     for section, field in AppConfig.model_fields.items():
         annotation = field.annotation
@@ -52,7 +52,7 @@ def _config_keys() -> list[str]:
 
 @pytest.mark.parametrize("path", DOCUMENTS, ids=lambda path: path.name)
 def test_documents_contain_no_emojis_or_pictographs(path: Path) -> None:
-    """La documentación solo usa ASCII y letras: ningún emoji, pictograma ni selector."""
+    """Ensure documentation uses only ASCII, Unicode letters, and Spanish inverted punctuation."""
     offenders = sorted(
         {
             f"U+{ord(char):04X}"
@@ -67,14 +67,14 @@ def test_documents_contain_no_emojis_or_pictographs(path: Path) -> None:
 
 @pytest.mark.parametrize("guide", (GUIDE_ES, GUIDE_EN), ids=lambda path: path.name)
 def test_guides_document_every_config_key(guide: Path) -> None:
-    """Cada clave aceptada por `AppConfig` aparece documentada en ambas guías."""
+    """Verify every key accepted by `AppConfig` is documented in both user guides."""
     text = _read(guide)
     missing = [key for key in _config_keys() if f"`{key}`" not in text]
     assert missing == []
 
 
 def test_guides_are_mirrored_section_by_section() -> None:
-    """Las guías en español e inglés tienen exactamente las mismas secciones numeradas."""
+    """Verify the Spanish and English user guides share identical numbered sections."""
     sections_es = _SECTION_NUMBER_RE.findall(_FENCE_RE.sub("", _read(GUIDE_ES)))
     sections_en = _SECTION_NUMBER_RE.findall(_FENCE_RE.sub("", _read(GUIDE_EN)))
     assert len(sections_es) > 40
@@ -83,7 +83,7 @@ def test_guides_are_mirrored_section_by_section() -> None:
 
 @pytest.mark.parametrize("path", DOCUMENTS, ids=lambda path: path.name)
 def test_relative_links_and_anchors_resolve(path: Path) -> None:
-    """Los enlaces relativos apuntan a archivos existentes y sus anclas a encabezados reales."""
+    """Verify all relative links point to existing files and anchors resolve to real headings."""
     broken: list[str] = []
     for target in _LINK_RE.findall(_FENCE_RE.sub("", _read(path))):
         if target.startswith(("http://", "https://", "mailto:")):

@@ -1,4 +1,4 @@
-"""Orquestador principal asyncio y punto de entrada CLI de NetPresence Sentinel."""
+"""Main asyncio orchestrator and CLI entry point for NetPresence Sentinel."""
 
 import argparse
 import asyncio
@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+import aiosqlite
 import httpx
 from pydantic import ValidationError
 
@@ -30,13 +31,14 @@ from netpresence.storage.repository import DeviceRepository
 
 logger = logging.getLogger(__name__)
 
-# httpx registra en INFO la URL completa de cada petición. La URL de la API de Telegram contiene
-# el token del bot (y la de Pi-hole v5, su contraseña), así que se limitan a WARNING o superior.
+# `httpx` logs the full request URL at INFO level. Telegram's API path embeds the bot token and
+# Pi-hole v5 embeds the API password in the query string, so both HTTP client loggers are clamped
+# to WARNING or higher.
 HTTP_CLIENT_LOGGERS: tuple[str, ...] = ("httpx", "httpcore")
 
 
 def configure_logging(level: str) -> None:
-    """Configura el logging del demonio sin exponer credenciales de clientes HTTP."""
+    """Configure daemon logging while keeping HTTP client URLs out of logs."""
     logging.basicConfig(
         level=getattr(logging, level),
         format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -46,30 +48,30 @@ def configure_logging(level: str) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Construye el parser de argumentos de línea de comandos."""
+    """Build the command-line argument parser."""
     parser = argparse.ArgumentParser(
         prog="netpresence",
-        description="NetPresence Sentinel: demonio de presencia LAN y seguridad IoT.",
+        description="NetPresence Sentinel: LAN presence detection and IoT security daemon.",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=Path("config.yaml"),
-        help="Ruta al archivo de configuración YAML (por defecto: config.yaml).",
+        help="Path to the YAML configuration file (default: config.yaml).",
     )
     parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
         default="INFO",
-        help="Nivel de logging del demonio (por defecto: INFO).",
+        help="Daemon logging level (default: INFO).",
     )
     parser.add_argument(
         "--heartbeat-file",
         type=Path,
         default=None,
         help=(
-            "Archivo que el demonio actualiza mientras está sano, para el HEALTHCHECK de "
-            "Docker (`python -m netpresence.health <archivo>`). Por defecto, desactivado."
+            "File refreshed while the daemon is healthy, used by Docker HEALTHCHECK "
+            "(`python -m netpresence.health <file>`). Disabled by default."
         ),
     )
     actions = parser.add_mutually_exclusive_group()
@@ -77,97 +79,110 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--check-config",
         action="store_true",
         help=(
-            "Valida el archivo de configuración, muestra un resumen sin secretos y termina "
-            "(código 0 si es válido, 1 si no). No captura tráfico."
+            "Validate the configuration file, print a redacted summary, and exit "
+            "(status 0 if valid, 1 otherwise). Captures no traffic."
         ),
     )
     actions.add_argument(
         "--status",
         action="store_true",
         help=(
-            "Consulta la base SQLite en solo lectura y muestra el estado actual de los "
-            "dispositivos registrados sin interferir con el demonio."
+            "Open the SQLite database in read-only mode and print the current state of "
+            "tracked devices without interfering with a running daemon."
         ),
     )
     actions.add_argument(
         "--events",
         action="store_true",
         help=(
-            "Consulta los últimos registros de `events_log` (transiciones y alertas de seguridad) "
-            "en solo lectura. Usa `--limit` para ajustar la cantidad."
+            "Read recent rows from `events_log` (state transitions and security alerts) in "
+            "read-only mode. Use `--limit` to adjust row count."
         ),
     )
     actions.add_argument(
         "--reset-baseline",
-        metavar="SLUG_O_MAC",
+        metavar="SLUG_OR_MAC",
         default=None,
         help=(
-            "Elimina las líneas base de puertos y DNS de un dispositivo IoT (por slug de "
-            "config.yaml o MAC) para reaprenderlas desde cero."
+            "Delete port and DNS baselines for an IoT device (by `config.yaml` slug or MAC) "
+            "so they are learned again from scratch."
         ),
     )
     parser.add_argument(
         "--limit",
         type=int,
         default=20,
-        help="Número máximo de filas a mostrar con `--events` (por defecto: 20).",
+        help="Maximum number of rows to display with `--events` (default: 20).",
     )
     return parser
 
 
 def _format_utc(timestamp: float) -> str:
     if timestamp <= 0.0:
-        return "nunca"
+        return "never"
     return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 async def format_status_report(config: AppConfig) -> str:
-    """Lee `devices` en solo lectura y devuelve un resumen tabular del inventario en LAN."""
+    """Query `devices` in read-only mode and render a tabular LAN inventory summary."""
     async with DeviceRepository(config.storage.db_path, read_only=True) as repo:
         records = await repo.list_devices()
 
     if not records:
-        return f"Sin dispositivos registrados en {config.storage.db_path}"
+        return f"No devices recorded in {config.storage.db_path}"
+
+    gateway_mac = config.network.gateway_mac
+
+    def effective_role(role: str, mac: str) -> str:
+        # Mirror `StateEngine.compute_metrics`: the configured gateway counts as known
+        # infrastructure even when omitted from `devices`.
+        return "infra" if (role == "untrusted" and mac == gateway_mac) else role
 
     state_order = {PresenceState.HOME: 0, PresenceState.GRACE: 1, PresenceState.AWAY: 2}
     ordered = sorted(
         records,
-        key=lambda rec: (state_order[rec.state], rec.role, rec.slug or rec.mac),
+        key=lambda rec: (
+            state_order[rec.state],
+            effective_role(rec.role, rec.mac),
+            rec.slug or rec.mac,
+        ),
     )
     counts = Counter(rec.state for rec in ordered)
     untrusted_online = sum(
         1
         for rec in ordered
-        if rec.role == "untrusted" and rec.state in (PresenceState.HOME, PresenceState.GRACE)
+        if effective_role(rec.role, rec.mac) == "untrusted"
+        and rec.state in (PresenceState.HOME, PresenceState.GRACE)
     )
     lines = [
-        f"Estado de dispositivos ({config.storage.db_path}): "
+        f"Device status ({config.storage.db_path}): "
         f"total={len(ordered)}, HOME={counts[PresenceState.HOME]}, "
         f"GRACE={counts[PresenceState.GRACE]}, AWAY={counts[PresenceState.AWAY]}, "
         f"untrusted_online={untrusted_online}"
     ]
     for rec in ordered:
-        label = rec.slug or "-"
+        role_text = effective_role(rec.role, rec.mac)
+        label = rec.slug or ("gateway" if rec.mac == gateway_mac else "-")
         ip_text = rec.last_ip or "-"
-        vendor_text = rec.vendor or ("MAC aleatoria" if rec.is_randomized else "-")
+        vendor_text = rec.vendor or ("Randomized MAC" if rec.is_randomized else "-")
         lines.append(
-            f"  [{rec.state.value:<5}] {rec.role:<9} {label:<18} {rec.mac}  "
-            f"{ip_text:<15} {vendor_text} (última vez: {_format_utc(rec.last_seen)})"
+            f"  [{rec.state.value:<5}] {role_text:<9} {label:<18} {rec.mac}  "
+            f"{ip_text:<15} {vendor_text} (last seen: {_format_utc(rec.last_seen)})"
         )
     return "\n".join(lines)
 
 
 async def format_events_report(config: AppConfig, *, limit: int = 20) -> str:
-    """Lee las últimas filas de `events_log` en solo lectura y las formatea para terminal."""
+    """Read the most recent rows from `events_log` in read-only mode for terminal output."""
     if limit <= 0:
-        raise ValueError("--limit debe ser mayor que 0")
+        raise ValueError("--limit must be greater than 0")
     async with DeviceRepository(config.storage.db_path, read_only=True) as repo:
         events = await repo.list_recent_events(limit=limit)
 
     if not events:
-        return f"Sin eventos registrados en {config.storage.db_path}"
+        return f"No events recorded in {config.storage.db_path}"
 
-    lines = [f"Últimos {len(events)} eventos ({config.storage.db_path}):"]
+    lines = [f"Last {len(events)} events ({config.storage.db_path}):"]
     for event in events:
         ts_text = _format_utc(float(event["timestamp"]))
         payload = json.dumps(event["payload"], ensure_ascii=False, sort_keys=True)
@@ -176,7 +191,7 @@ async def format_events_report(config: AppConfig, *, limit: int = 20) -> str:
 
 
 async def reset_device_baseline(config: AppConfig, target: str) -> str:
-    """Elimina líneas base de puertos y DNS para el slug o MAC indicado en SQLite."""
+    """Remove persisted port and DNS baselines for the given device slug or MAC."""
     cleaned = target.strip()
     by_slug = {device.slug: device.mac for device in config.devices}
     if cleaned in by_slug:
@@ -187,64 +202,64 @@ async def reset_device_baseline(config: AppConfig, target: str) -> str:
         label = mac
 
     if not config.storage.db_path.is_file():
-        raise FileNotFoundError(f"Base de datos no encontrada: {config.storage.db_path}")
+        raise FileNotFoundError(f"Database not found: {config.storage.db_path}")
 
     async with DeviceRepository(config.storage.db_path) as repo:
         ports_removed, dns_removed = await repo.reset_iot_baselines(mac)
     return (
-        f"Líneas base reiniciadas para {label}: "
-        f"{ports_removed} filas de puertos y {dns_removed} filas DNS eliminadas."
+        f"Baselines reset for {label}: "
+        f"{ports_removed} port rows and {dns_removed} DNS rows deleted."
     )
 
 
 def describe_config(config: AppConfig, path: Path) -> str:
-    """Resumen legible (sin contraseñas ni tokens) de una configuración ya validada."""
+    """Render a human-readable summary of a validated configuration without secrets."""
     network = config.network
     gateway = (
-        f"{network.gateway_ip} (gateway_mac {network.gateway_mac}: anti-ARP spoofing activo)"
+        f"{network.gateway_ip} (gateway_mac {network.gateway_mac}: anti-ARP spoofing active)"
         if network.gateway_mac
-        else f"{network.gateway_ip} (sin gateway_mac: no se protege como IP fija)"
+        else f"{network.gateway_ip} (no gateway_mac: not protected as a static IP)"
     )
     static_ips = [device.slug for device in config.devices if device.static_ip is not None]
-    static_text = ", ".join(static_ips) or "ninguna en devices"
+    static_text = ", ".join(static_ips) or "none in devices"
     proxies = len(config.security.arp_proxy_macs)
     roles = Counter(device.role for device in config.devices)
-    roles_text = ", ".join(f"{role}={count}" for role, count in sorted(roles.items())) or "ninguno"
+    roles_text = ", ".join(f"{role}={count}" for role, count in sorted(roles.items())) or "none"
     presence = config.presence
     sweep = (
-        f"cada {presence.sweep_interval_sec}s a {presence.sweep_rate_pps} pps"
+        f"every {presence.sweep_interval_sec}s at {presence.sweep_rate_pps} pps"
         if presence.sweep_enabled
-        else "desactivado"
+        else "disabled"
     )
     telegram = config.telegram
     if telegram.enabled:
         extra = ", ".join(telegram.notify_event_types)
-        telegram_text = f"activado (CRITICAL{' + ' + extra if extra else ''})"
+        telegram_text = f"enabled (CRITICAL{' + ' + extra if extra else ''})"
     else:
-        telegram_text = "desactivado"
+        telegram_text = "disabled"
     dns = config.dns
-    dns_text = f"{dns.provider} en {dns.base_url}" if dns.enabled else "desactivada"
+    dns_text = f"{dns.provider} at {dns.base_url}" if dns.enabled else "disabled"
     mqtt = config.mqtt
     if mqtt.tls_enabled:
-        tls_text = "TLS sin verificar hostname" if mqtt.tls_insecure else "TLS"
+        tls_text = "TLS without hostname verification" if mqtt.tls_insecure else "TLS"
         if mqtt.ca_cert is not None:
             tls_text = f"{tls_text}, ca_cert={mqtt.ca_cert}"
     else:
-        tls_text = "sin TLS"
+        tls_text = "no TLS"
     return "\n".join(
         [
-            f"Configuración válida: {path}",
-            f"  Red: interfaz {network.interface}, subred {network.subnet}, gateway {gateway}",
+            f"Valid configuration: {path}",
+            f"  Network: interface {network.interface}, subnet {network.subnet}, gateway {gateway}",
             f"  MQTT: {mqtt.host}:{mqtt.port} ({tls_text}, base_topic={mqtt.base_topic}, "
             f"discovery_prefix={mqtt.discovery_prefix}, client_id={mqtt.client_id})",
-            f"  Dispositivos: {len(config.devices)} ({roles_text})",
-            f"  IP fijas protegidas: {static_text} (proxies ARP autorizados: {proxies})",
-            f"  Barrido suave: {sweep}",
+            f"  Devices: {len(config.devices)} ({roles_text})",
+            f"  Protected static IPs: {static_text} (authorized ARP proxies: {proxies})",
+            f"  Soft sweep: {sweep}",
             f"  Telegram: {telegram_text}",
-            f"  Correlación DNS: {dns_text}",
-            f"  Base de datos: {config.storage.db_path} "
-            f"(retención: historial {config.storage.retention_days} días, "
-            f"desconocidos {config.storage.untrusted_retention_days} días)",
+            f"  DNS correlation: {dns_text}",
+            f"  Database: {config.storage.db_path} "
+            f"(retention: history {config.storage.retention_days} days, "
+            f"unknown devices {config.storage.untrusted_retention_days} days)",
         ]
     )
 
@@ -263,14 +278,14 @@ async def run_daemon(
     heartbeat_file: Path | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> None:
-    """Inicializa y orquesta los componentes asíncronos y el manejo de SIGINT/SIGTERM.
+    """Initialize and orchestrate all asynchronous daemon components until signaled to stop.
 
-    Con `heartbeat_file`, el archivo se actualiza cada `heartbeat_interval_sec` mientras la
-    captura BPF esté activa y se elimina al detenerse.
+    When `heartbeat_file` is provided, the file is touched every `heartbeat_interval_sec` while
+    BPF capture remains healthy and removed on shutdown.
     """
     config = await asyncio.to_thread(load_config, config_path)
     logger.info(
-        "Iniciando NetPresence Sentinel v%s (iface=%s, broker=%s:%d%s, dispositivos=%d)",
+        "Starting NetPresence Sentinel v%s (iface=%s, broker=%s:%d%s, devices=%d)",
         __version__,
         config.network.interface,
         config.mqtt.host,
@@ -289,8 +304,9 @@ async def run_daemon(
                 loop.add_signal_handler(sig, managed_stop.set)
                 registered_signals.append(sig)
             except NotImplementedError:
-                # Los bucles fuera de POSIX o del hilo principal no soportan manejadores de señal.
-                logger.debug("Señal %s no soportada en este loop", sig.name)
+                # Non-POSIX event loops or loops running off the main thread do not support POSIX
+                # signal handlers.
+                logger.debug("Signal %s is not supported on this event loop", sig.name)
 
     event_queue: asyncio.Queue[NetworkEvent] = asyncio.Queue(maxsize=4096)
     repository = DeviceRepository(config.storage.db_path)
@@ -334,23 +350,27 @@ async def run_daemon(
     dns_collector: DnsLogCollector | None = None
 
     try:
-        # Secuencia de arranque deliberadamente secuencial antes de lanzar el TaskGroup: valida de
-        # forma fail-fast la base SQLite y las capacidades CAP_NET_RAW del sniffer, e hidrata MACs
-        # conocidas y estados iniciales antes de habilitar la captura pasiva y la publicación MQTT.
+        # Deliberately sequential bootstrap before spawning the TaskGroup: verify SQLite access
+        # and CAP_NET_RAW capture permissions up front, and hydrate known MACs and initial states
+        # before live packet ingestion or MQTT publishing begins.
         await repository.connect()
         await security_monitor.initialize()
         await state_engine.initialize()
         await sniffer.start()
         security_monitor.set_host_binding_provider(sniffer.host_binding)
-        # Bajo systemd (`Type=notify`), `READY=1` solo se emite tras validar SQLite y abrir el
-        # socket BPF; a partir de aquí `run_heartbeat` mantiene el watchdog con `WATCHDOG=1`.
+        # Seed the host's own IPv4 immediately so it is protected before `StateEngine` processes
+        # its first captured packet rather than waiting for `SecurityMonitor.run()`'s first tick.
+        security_monitor.refresh_host_binding()
+        # Under systemd (`Type=notify`), `READY=1` is sent only after SQLite and the BPF socket are
+        # live; `run_heartbeat` then keeps the service watchdog fed with periodic `WATCHDOG=1`.
         systemd_notify = has_systemd_notify()
         if systemd_notify:
             sd_notify("READY=1")
         if config.dns.enabled:
-            # Se restaura el cursor DNS persistido solo si cae dentro de la última ventana
-            # `poll_interval_sec`. Si el demonio estuvo detenido más tiempo, se descartan el cursor
-            # y las firmas previas para no cruzar consultas antiguas con concesiones DHCP nuevas.
+            # Restore the persisted DNS cursor only if it falls within the most recent
+            # `poll_interval_sec` window. After longer downtime, discard the saved cursor and
+            # tie-breaker signatures so historical DNS rows are not correlated against newer DHCP
+            # leases.
             saved_cursor_raw = await repository.get_daemon_state("dns_cursor_ts")
             saved_cursor = 0.0
             saved_seen: list[tuple[str, str, str]] = []
@@ -423,11 +443,11 @@ async def run_daemon(
         for sig in registered_signals:
             with contextlib.suppress(NotImplementedError):
                 loop.remove_signal_handler(sig)
-        logger.info("NetPresence Sentinel detenido limpiamente")
+        logger.info("NetPresence Sentinel stopped cleanly")
 
 
 def cli(argv: Sequence[str] | None = None) -> None:
-    """Punto de entrada ejecutable para el comando `netpresence`."""
+    """Console script entry point for the `netpresence` command."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -447,10 +467,10 @@ def cli(argv: Sequence[str] | None = None) -> None:
             print(asyncio.run(reset_device_baseline(load_config(args.config), args.reset_baseline)))
             return
         asyncio.run(run_daemon(args.config, heartbeat_file=args.heartbeat_file))
-    except (FileNotFoundError, ValueError, ValidationError, RuntimeError) as exc:
-        logger.error("Error fatal de inicio: %s", exc)
-        # `from None` evita volcar trazas internas en fallos esperados de configuración o permisos,
-        # dejando en los registros del servicio una única línea de diagnóstico limpia.
+    except (OSError, aiosqlite.Error, ValueError, ValidationError, RuntimeError) as exc:
+        logger.error("Fatal startup error: %s", exc)
+        # `from None` omits internal tracebacks on expected configuration, permission, or SQLite
+        # startup failures, leaving a single clean diagnostic line in service logs.
         raise SystemExit(1) from None
     except KeyboardInterrupt:
         pass

@@ -1,4 +1,4 @@
-# Artefactos de compilación y empaquetado de Python
+# Python build and packaging artifacts
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,11 +6,11 @@ __pycache__/
 dist/
 build/
 
-# Entornos virtuales locales
+# Local virtual environments
 .venv/
 venv/
 
-# Cachés de herramientas de análisis estático, pruebas y cobertura
+# Static analysis, test, and coverage caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -20,8 +20,8 @@ htmlcov/
 .tox/
 .nox/
 
-# Configuración local con credenciales (token de Telegram, contraseñas MQTT y DNS), incluidas
-# sus variantes, copias y sobrescrituras de Docker Compose. Solo se versiona `config.example.yaml`.
+# Local configuration holding credentials (Telegram token, MQTT and DNS passwords), including
+# variants, backups, and Docker Compose overrides. Only `config.example.yaml` is tracked.
 config.yaml
 config.yml
 config.yaml.*
@@ -35,8 +35,8 @@ docker-compose.override.yaml
 compose.override.yml
 compose.override.yaml
 
-# Material criptográfico, certificados de CA privadas y variables de entorno locales.
-# Incluye claves, certificados, solicitudes CSR y archivos de serie `.srl` creados por OpenSSL.
+# Cryptographic material, private CA certificates, and local environment files.
+# Covers keys, certificates, CSRs, and OpenSSL `.srl` serial files.
 .env
 .env.*
 !.env.example
@@ -58,9 +58,9 @@ id_rsa*
 id_ed25519*
 id_ecdsa*
 
-# Bases de datos SQLite (con diarios WAL/SHM en cualquier ruta) y capturas de tráfico LAN:
-# contienen el inventario real de direcciones MAC, IPs, hostnames y paquetes de la red local.
-# De `data/` únicamente se versiona `.gitkeep` para preservar el directorio vacío en el repositorio.
+# SQLite databases (including WAL/SHM sidecars in any path) and LAN packet captures:
+# they store real LAN MAC addresses, IPs, hostnames, and captured traffic.
+# Inside `data/`, only `.gitkeep` is tracked to preserve the empty mount directory.
 data/*
 !data/.gitkeep
 *.db
@@ -79,13 +79,13 @@ data/*
 *.pcapng
 *.cap
 
-# Registros de ejecución, archivos PID y archivos de latido (heartbeat) generados en ejecución
+# Runtime logs, PID files, and daemon health heartbeat files
 *.log
 nohup.out
 *.heartbeat
 *.pid
 
-# Copias temporales y configuración local de editores, herramientas de desarrollo y sistema operativo
+# Editor backups, local IDE settings, and OS metadata
 *.bak
 *.orig
 *.swp

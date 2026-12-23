@@ -1,4 +1,4 @@
-"""Fixtures compartidas de la suite de pruebas."""
+"""Shared pytest fixtures for the NetPresence Sentinel test suite."""
 
 import logging
 import subprocess
@@ -12,10 +12,10 @@ from netpresence.main import HTTP_CLIENT_LOGGERS
 
 @pytest.fixture
 def restore_http_loggers() -> Iterator[None]:
-    """Restaura los niveles de `httpx` y `httpcore` tras ejecutar `configure_logging`.
+    """Restore `httpx` and `httpcore` logger levels after invoking `configure_logging`.
 
-    `configure_logging` muta el estado global del módulo `logging` para impedir que los clientes
-    HTTP registren URLs con credenciales; esta fixture aísla ese cambio por prueba.
+    `configure_logging` mutates global `logging` state to prevent HTTP libraries from logging
+    credential-bearing URLs; this fixture isolates that side effect per test.
     """
     saved = {name: logging.getLogger(name).level for name in HTTP_CLIENT_LOGGERS}
     yield
@@ -25,12 +25,11 @@ def restore_http_loggers() -> Iterator[None]:
 
 @pytest.fixture(scope="session")
 def tls_cert_files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """Genera certificados ECDSA P-256 efímeros para pruebas TLS sin versionar claves PEM.
+    """Generate ephemeral ECDSA P-256 certificates for TLS tests without tracking PEM keys.
 
-    Mantener la generación en tiempo de ejecución (una única vez por sesión de pytest) evita
-    incluir encabezados de clave privada en el repositorio y reproduce el flujo real de una CA
-    privada con extensión `subjectAltName` (`DNS:mosquitto.lan, IP:127.0.0.1`) más una segunda CA
-    ajena para validar el rechazo ante suplantación.
+    Generating certificates at runtime (once per pytest session) avoids committing private key
+    headers to Git while reproducing a real private-CA flow with `subjectAltName`
+    (`DNS:mosquitto.lan, IP:127.0.0.1`) plus an unrelated CA to verify spoof rejection.
     """
     cert_dir = tmp_path_factory.mktemp("tls_certs")
     ca_key = cert_dir / "ca.key"

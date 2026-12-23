@@ -1,1 +1,1 @@
-"""Capa de persistencia asíncrona sobre SQLite en modo WAL."""
+"""Asynchronous SQLite persistence layer configured in WAL mode."""

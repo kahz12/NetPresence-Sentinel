@@ -47,19 +47,19 @@ select = ["E", "F", "I", "B", "UP", "N", "ASYNC", "SIM", "RUF"]
 
 [tool.mypy]
 python_version = "3.12"
-# Se aplica comprobación estricta de tipos sobre el código de producción y la suite de pruebas.
+# Enforce strict static type checking across both production modules and the test suite.
 strict = true
 files = ["src/netpresence", "tests"]
 
-# Scapy construye dinámicamente sus capas de protocolo (ARP, BOOTP, DHCP, DNS) y no distribuye
-# stubs PEP 561 completos, por lo que se omiten sus importaciones sin tipado.
+# Scapy constructs protocol layers (ARP, BOOTP, DHCP, DNS) dynamically and does not ship complete
+# PEP 561 type stubs, so missing imports under `scapy.*` are exempted here.
 [[tool.mypy.overrides]]
 module = ["scapy.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Ejecuta automáticamente las corrutinas de prueba en un event loop aislado por función, evitando
-# fugas de estado o tareas pendientes entre casos de prueba.
+# Run every async test coroutine in an isolated per-function event loop so background tasks or
+# state never leak between test cases.
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

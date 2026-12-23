@@ -1,4 +1,4 @@
-"""Captura pasiva de paquetes ARP, DHCP y mDNS mediante Scapy en hilo dedicado."""
+"""Passive capture of ARP, DHCP, and mDNS frames via Scapy on a dedicated capture thread."""
 
 import asyncio
 import contextlib
@@ -25,18 +25,16 @@ from netpresence.models import NetworkEvent, normalize_mac
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BPF_FILTER = "arp or (udp and (port 67 or port 68 or port 5353))"
-# Direcciones MAC que nunca identifican a un host real: nula (habitual en campos destino ARP) y
-# broadcast L2.
+# Non-host L2 addresses: all-zero (common in ARP target placeholders) and Ethernet broadcast.
 _IGNORED_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
-# Petición `ioctl` de Linux que devuelve la IPv4 de una interfaz y longitud útil de su nombre
-# (`IFNAMSIZ` menos el terminador nulo).
+# Linux `ioctl` request code returning an interface's IPv4 address, and maximum interface name
+# length (`IFNAMSIZ` minus the trailing NUL terminator).
 _SIOCGIFADDR = 0x8915
 _IFNAME_MAX_BYTES = 15
 
 
 class SnifferBackendProtocol(Protocol):
-    """Contrato estructural mínimo para el backend de captura en hilo dedicado."""
+    """Minimal structural contract for the background packet capture backend."""
 
     running: bool
     exception: Exception | None
@@ -65,35 +63,35 @@ def _clean_mac(raw: object) -> str | None:
 
 
 def _resolve_interface_mac(interface: str) -> str | None:
-    """Obtiene la MAC de la interfaz de captura o `None` si no existe o no tiene MAC."""
+    """Return the hardware MAC of `interface`, or `None` if missing or without a MAC."""
     try:
         raw = get_if_hwaddr(interface)
     except Exception:
-        # Según la plataforma y el tipo de interfaz, Scapy lanza OSError, ValueError o sus propias
-        # excepciones. Sin MAC propia el sniffer simplemente no puede filtrar su propio tráfico.
+        # Depending on kernel and interface type, Scapy may raise `OSError`, `ValueError`, or
+        # Scapy-specific exceptions. Falling back to `None` simply disables self-traffic filtering.
         return None
     return _clean_mac(raw)
 
 
 def _resolve_interface_ip(interface: str) -> str | None:
-    """Obtiene la IPv4 actual de la interfaz o `None` si no existe o no tiene dirección."""
-    # Se consulta al kernel en cada llamada porque la tabla de interfaces de Scapy se carga una sola
-    # vez y no refleja un cambio de dirección posterior (p. ej. al renovar DHCP).
+    """Query the kernel for `interface`'s current IPv4 address, or `None` if unassigned."""
+    # Query the kernel directly on each call because Scapy caches its interface table at import
+    # time and will not reflect subsequent DHCP address changes.
     request = struct.pack("256s", interface.encode()[:_IFNAME_MAX_BYTES])
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
             reply = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, request)
         except OSError:
             return None
-    # `struct ifreq`: 16 bytes de nombre y un `sockaddr_in` cuya dirección empieza en el byte 4.
+    # `struct ifreq`: 16-byte interface name followed by `sockaddr_in`, whose IPv4 sits at byte +4.
     return _clean_ip(socket.inet_ntoa(reply[20:24]))
 
 
 def _clean_ip(raw: object) -> str | None:
-    """Devuelve la IPv4 unicast normalizada o `None` si no es una dirección de host válida.
+    """Return a normalized unicast IPv4 host address, or `None` for non-host addresses.
 
-    Descarta `0.0.0.0` (frecuente en ARP Probes RFC 5227 y DHCP DISCOVER), broadcast, multicast y
-    loopback para no contaminar `last_ip` sin impedir que el evento acredite presencia por MAC.
+    Filters out `0.0.0.0` (used in RFC 5227 ARP probes and DHCP DISCOVER), broadcast, multicast,
+    and loopback addresses so `last_ip` is never polluted while still allowing MAC presence events.
     """
     if raw is None:
         return None
@@ -125,8 +123,8 @@ def _clean_hostname(raw: object) -> str | None:
 
 
 def _iter_dns_records(section: Any) -> list[Any]:
-    # Scapy expone los registros DNS como `list` en paquetes construidos en memoria y como cadena
-    # enlazada de capas `DNSRR.payload` al diseccionar bytes capturados en red.
+    # Scapy exposes DNS answer records as a Python `list` on programmatically constructed packets,
+    # whereas packets dissected from wire bytes form a linked chain via `DNSRR.payload`.
     if section is None:
         return []
     if isinstance(section, list):
@@ -143,8 +141,8 @@ def _extract_mdns_hostname(dns_layer: Any) -> str | None:
     if int(dns_layer.qr) != 1:
         return None
     for record in _iter_dns_records(dns_layer.an):
-        # Solo los registros A (tipo 1, IPv4) asocian un nombre `<equipo>.local` a la dirección
-        # del dispositivo que responde; PTR, SRV y TXT describen servicios, no el equipo.
+        # Only A records (type 1, IPv4) bind a `<host>.local` name to the responding host itself;
+        # PTR, SRV, and TXT records advertise service instances rather than the host name.
         if int(record.type) == 1:
             rrname = _clean_hostname(record.rrname)
             if rrname and rrname.lower().endswith(".local"):
@@ -160,20 +158,20 @@ def parse_packet(
     now: float | None = None,
     monotonic_now: float | None = None,
 ) -> NetworkEvent | None:
-    """Convierte un paquete Scapy (ARP, DHCP o mDNS) en un `NetworkEvent` inmutable."""
+    """Convert a Scapy packet (ARP, DHCP, or mDNS) into an immutable `NetworkEvent`."""
     timestamp = time.time() if now is None else now
 
     if packet.haslayer(ARP):
         arp = packet[ARP]
         frame_mac = _clean_mac(packet[Ether].src) if packet.haslayer(Ether) else None
-        # La identidad del dispositivo es `hwsrc`: es lo que los demás equipos guardan en su caché
-        # ARP y se conserva aunque un repetidor reescriba la trama. La MAC de la trama viaja aparte
-        # para que SecurityMonitor pueda comparar ambas.
+        # `hwsrc` is the logical host identity cached by peers on the LAN and survives repeaters
+        # that rewrite outer Ethernet headers; `frame_mac` is preserved separately so
+        # `SecurityMonitor` can cross-check both addresses.
         mac = _clean_mac(arp.hwsrc) if arp.hwsrc else frame_mac
         if mac is None:
             return None
         ip = _clean_ip(arp.psrc)
-        # Gratuitous ARP (RFC 5227): el remitente anuncia su propia IP fijando `psrc == pdst`.
+        # Gratuitous ARP (RFC 5227): the sender announces its own address by setting `psrc == pdst`.
         is_gratuitous = bool(ip is not None and str(arp.psrc) == str(arp.pdst))
         return NetworkEvent(
             timestamp=timestamp,
@@ -188,9 +186,9 @@ def parse_packet(
 
     if packet.haslayer(DHCP) and packet.haslayer(BOOTP):
         bootp = packet[BOOTP]
-        # Solo BOOTREQUEST (op=1): lo envía el propio cliente, así que demuestra que está en la
-        # red. Un BOOTREPLY (op=2) lo envía el servidor DHCP; su MAC de origen es la del router y
-        # no prueba que el cliente destinatario siga conectado.
+        # Accept only BOOTREQUEST (`op=1`), emitted directly by the client and therefore proving
+        # live presence. BOOTREPLY (`op=2`) comes from the DHCP server and does not prove that the
+        # target client is currently reachable.
         if int(bootp.op) != 1:
             return None
 
@@ -211,8 +209,8 @@ def parse_packet(
             elif key == "hostname" and hostname is None:
                 hostname = _clean_hostname(val)
 
-        # Prioridad de dirección IP en DHCP: opción 50 (`requested_addr`, alta inicial), luego
-        # `ciaddr` (renovaciones de concesión) y finalmente la IP de origen del paquete.
+        # DHCP IP precedence: option 50 (`requested_addr`, initial lease request), then `ciaddr`
+        # (lease renewal), and finally the IPv4 source header if present.
         ip = requested_ip or _clean_ip(bootp.ciaddr)
         if ip is None and packet.haslayer(IP):
             ip = _clean_ip(packet[IP].src)
@@ -266,11 +264,11 @@ def _default_sniffer_factory(
 
 
 class PacketSniffer:
-    """Productor pasivo que publica eventos de red en `event_queue` sin bloquear asyncio.
+    """Passive packet producer forwarding captured frames into `event_queue` off the event loop.
 
-    Descarta los paquetes emitidos por la propia interfaz de captura (ARP del host, sondeos y
-    barrido suave del prober): no aportan presencia de otros dispositivos y harían que el
-    propio Sentinel apareciera como intruso o disparara ARP_STORM durante el barrido.
+    Frames originating from the capture interface's own MAC (host ARP traffic, `GRACE` probes, and
+    soft subnet sweeps) are filtered out so Sentinel never reports itself as an unknown host or
+    triggers `ARP_STORM` during sweeps.
     """
 
     def __init__(
@@ -299,14 +297,14 @@ class PacketSniffer:
 
     @property
     def is_capturing(self) -> bool:
-        """Indica si el hilo de captura BPF está activo (lo usa el heartbeat de salud)."""
+        """Return whether the BPF capture thread is currently active (sampled by health checks)."""
         return self._backend is not None and self._backend.running
 
     def host_binding(self) -> tuple[str, str] | None:
-        """Par `(ip, mac)` actual de la interfaz de captura, o `None` si le falta alguno.
+        """Return the capture interface's current `(ip, mac)`, or `None` if either is unavailable.
 
-        El propio host nunca aparece en `event_queue` porque su tráfico se descarta; este método
-        permite a SecurityMonitor proteger también su dirección.
+        Because the host's own frames are filtered out before reaching `event_queue`, this accessor
+        lets `SecurityMonitor` register and defend the Sentinel host's own IPv4 address.
         """
         if self._interface_mac is None:
             return None
@@ -314,7 +312,7 @@ class PacketSniffer:
         return (ip, self._interface_mac) if ip is not None else None
 
     async def start(self) -> None:
-        """Inicia la captura pasiva con filtro BPF en un hilo dedicado."""
+        """Start passive BPF packet capture on a dedicated background thread."""
         if self._backend is not None and self._backend.running:
             return
 
@@ -329,45 +327,50 @@ class PacketSniffer:
         self._backend = backend
         backend.start()
 
-        # `AsyncSniffer` abre el socket BPF en su hilo secundario y activa `started_event` solo si
-        # lo consigue. Sin `CAP_NET_RAW` o con una interfaz inexistente, el hilo termina sin
-        # activarlo: la espera vence al cabo de `start_timeout_sec` y la causa queda en
-        # `backend.exception`. Si vence sin excepción o `running` sigue falso, se limpia y falla.
+        # `AsyncSniffer` opens the BPF socket on its worker thread and signals `started_event` only
+        # on success. Without `CAP_NET_RAW` or on an invalid interface, the thread exits without
+        # signaling and records the cause in `backend.exception`. If the wait times out without an
+        # exception or `running` stays false, tear down and fail fast.
         started = await asyncio.to_thread(started_event.wait, self._start_timeout_sec)
         if backend.exception is not None:
             self._backend = None
             raise RuntimeError(
-                f"Error al iniciar captura BPF en {self._config.interface}: {backend.exception}"
+                f"Failed to start BPF capture on {self._config.interface}: {backend.exception}"
             ) from backend.exception
         if not started or not backend.running:
             await self.stop()
             raise RuntimeError(
-                f"La captura BPF en {self._config.interface} no quedó activa tras "
+                f"BPF capture on {self._config.interface} did not become active within "
                 f"{self._start_timeout_sec:.1f}s"
             )
 
         logger.info(
-            "Captura pasiva BPF iniciada en interfaz %s (filtro=%r, MAC propia ignorada=%s)",
+            "Passive BPF capture started on interface %s (filter=%r, ignored own MAC=%s)",
             self._config.interface,
             self._config.bpf_filter,
             self._interface_mac,
         )
 
     def _on_packet(self, packet: Any) -> None:
-        """Callback ejecutado en el hilo de Scapy; encola de forma thread-safe en asyncio."""
+        """Scapy thread callback that hands parsed events safely onto the asyncio event loop."""
         try:
             event = parse_packet(packet, monotonic_now=time.monotonic())
         except Exception:
-            logger.debug("Error al parsear paquete capturado", exc_info=True)
+            logger.debug("Failed to parse captured packet", exc_info=True)
             return
 
-        if event is None or event.mac == self._interface_mac:
+        # Ignore frames genuinely transmitted by this interface. Checking `frame_mac` in addition
+        # to `event.mac` ensures a forged ARP from another host claiming our MAC in `hwsrc` still
+        # reaches `SecurityMonitor` as an `ARP_MAC_MISMATCH`.
+        if event is None or (
+            event.mac == self._interface_mac and event.frame_mac in (None, self._interface_mac)
+        ):
             return
 
         loop = self._loop
         if loop is not None and not loop.is_closed():
-            # `asyncio.Queue` no es thread-safe; se delega el encolado al event loop y se ignora
-            # `RuntimeError` si el bucle se cierra mientras llega una última trama en el apagado.
+            # `asyncio.Queue` is not thread-safe; schedule insertion on the event loop thread and
+            # suppress `RuntimeError` if a final packet arrives as the loop closes during shutdown.
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._enqueue_event, event)
 
@@ -375,7 +378,7 @@ class PacketSniffer:
         try:
             self._event_queue.put_nowait(event)
         except asyncio.QueueFull:
-            logger.warning("event_queue llena; descartando evento de %s", event.mac)
+            logger.warning("event_queue full; dropping event from %s", event.mac)
 
     def _stop_backend_sync(self) -> None:
         backend = self._backend
@@ -386,15 +389,15 @@ class PacketSniffer:
                 backend.stop(join=True)
 
     async def stop(self) -> None:
-        """Detiene el hilo de captura de forma ordenada."""
+        """Stop the background packet capture thread cleanly."""
         if self._backend is None:
             return
         await asyncio.to_thread(self._stop_backend_sync)
         self._backend = None
-        logger.info("Captura pasiva BPF detenida")
+        logger.info("Passive BPF capture stopped")
 
     async def supervise(self, stop_event: asyncio.Event) -> None:
-        """Vigila el hilo BPF y lo reinicia con backoff exponencial si cae la interfaz."""
+        """Watch the BPF capture thread and restart it with exponential backoff on link drops."""
         attempt = 0
         while not stop_event.is_set():
             if self._backend is None or not self._backend.running:
@@ -403,7 +406,7 @@ class PacketSniffer:
                     self._reconnect_max_sec,
                 )
                 logger.warning(
-                    "Captura BPF en %s inactiva; reintentando en %.2fs",
+                    "BPF capture on %s is inactive; retrying in %.2fs",
                     self._config.interface,
                     delay,
                 )
@@ -417,10 +420,10 @@ class PacketSniffer:
                 try:
                     await self.start()
                     attempt = 0
-                    logger.info("Captura BPF en %s restablecida", self._config.interface)
+                    logger.info("BPF capture on %s restored", self._config.interface)
                 except RuntimeError as exc:
                     attempt += 1
-                    logger.warning("Reintento de captura BPF fallido: %s", exc)
+                    logger.warning("BPF capture retry failed: %s", exc)
                 continue
 
             attempt = 0

@@ -1,1 +1,1 @@
-"""Capa de ingesta de tráfico pasivo (sniffer) y sondeo activo (prober)."""
+"""Network ingestion layer: passive packet sniffer, active prober, and DNS log collector."""

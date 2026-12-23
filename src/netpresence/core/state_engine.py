@@ -1,4 +1,4 @@
-"""Máquina de estados finitos (HOME, GRACE y AWAY) con histéresis de presencia."""
+"""Finite-state machine (`HOME`, `GRACE`, `AWAY`) implementing presence hysteresis."""
 
 import asyncio
 import contextlib
@@ -26,17 +26,17 @@ from netpresence.storage.repository import DeviceRepository
 
 logger = logging.getLogger(__name__)
 
-# Amortigua escrituras de `last_seen` en SQLite cuando un equipo activo genera tráfico continuo:
-# transiciones y cambios de metadatos se persisten al instante; las marcas periódicas se vuelcan
-# como máximo cada 30 s y cualquier remanente se guarda en `flush_checkpoints`.
+# Dampen SQLite `last_seen` write amplification for chatty devices: state transitions and metadata
+# changes flush immediately, periodic timestamps checkpoint at most once every 30 s, and any
+# remaining in-memory delta is flushed cleanly in `flush_checkpoints`.
 _CHECKPOINT_INTERVAL_SEC = 30.0
 
 _SECONDS_PER_DAY = 86_400.0
-# Cadencia de la poda por retención en un demonio en marcha; `initialize` la ejecuta además en cada
-# arranque, de modo que los reinicios frecuentes no la posponen.
+# Retention pruning cadence while running continuously; `initialize()` also prunes on every start
+# so frequent restarts never defer cleanup indefinitely.
 _PRUNE_INTERVAL_SEC = _SECONDS_PER_DAY
-# Tope de eventos drenados por iteración en `run` para que una ráfaga sostenida nunca bloquee el
-# apagado limpio ni la evaluación periódica de timeouts.
+# Cap the number of queued events drained per loop iteration so sustained traffic bursts cannot
+# starve timeout evaluation or graceful shutdown.
 _MAX_EVENT_BATCH = 256
 
 
@@ -54,7 +54,7 @@ def _resolve_grace_period(
 
 @dataclass(slots=True)
 class _TrackedDevice:
-    """Estado mutable interno de un dispositivo seguido por StateEngine."""
+    """Mutable in-memory state for a single host tracked by `StateEngine`."""
 
     mac: str
     slug: str | None
@@ -79,7 +79,7 @@ class _TrackedDevice:
 
 
 class StateEngine:
-    """Consumidor de `event_queue` que gestiona el ciclo de vida de presencia en LAN."""
+    """Consumes `event_queue` and drives the LAN presence lifecycle for every observed MAC."""
 
     def __init__(
         self,
@@ -100,8 +100,8 @@ class StateEngine:
         self._security_monitor = security_monitor
         self._eval_interval_sec = eval_interval_sec
         self._clock = clock
-        # Las duraciones operativas en memoria (inactividad, GRACE, cadencia de poda) usan reloj
-        # monotónico para ser inmunes a saltos NTP tras cortes eléctricos en SBCs sin pila RTC.
+        # All in-memory durations (inactivity, grace window, prune cadence) use a monotonic clock
+        # so NTP wall-clock jumps after power outages on SBCs without an RTC never skew timers.
         self._monotonic: Callable[[], float] = monotonic_clock or (
             time.monotonic if clock is time.time else clock
         )
@@ -124,11 +124,11 @@ class StateEngine:
             )
 
     def _resolve_event_mono(self, event: NetworkEvent) -> float:
-        """Devuelve la marca monotónica del evento para evaluar inactividad y GRACE sin deriva NTP.
+        """Return the monotonic timestamp for `event` so inactivity and grace ignore NTP steps.
 
-        Los productores reales (`PacketSniffer` y `ActiveProber`) adjuntan `monotonic_ts` al emitir
-        cada evento. Si llega un evento sin esa marca, se usa el reloj monotónico configurado o
-        `event.timestamp` para preservar determinismo en llamadas directas con tiempo simulado.
+        Live producers (`PacketSniffer` and `ActiveProber`) stamp `monotonic_ts` on every event.
+        When an event omits it, fall back to the injected monotonic clock or `event.timestamp` to
+        keep direct invocations with simulated time deterministic.
         """
         if event.monotonic_ts is not None:
             return event.monotonic_ts
@@ -142,7 +142,7 @@ class StateEngine:
         now: float | None = None,
         mono_now: float | None = None,
     ) -> None:
-        """Hidrata el estado persistido desde SQLite y sincroniza el estado inicial en MQTT."""
+        """Hydrate persisted state from SQLite and synchronize initial device states to MQTT."""
         current_time = self._clock() if now is None else now
         if mono_now is not None:
             current_mono = mono_now
@@ -154,14 +154,14 @@ class StateEngine:
 
         if self._repository is not None:
             async with self._repository.batch():
-                # config.yaml es la fuente de verdad de los dispositivos de confianza: los retirados
-                # (o reemplazados conservando el slug) pasan a `untrusted` antes de hidratar.
+                # `config.yaml` is the source of truth for trusted devices: removed MACs (or old
+                # hardware replaced under the same slug) are demoted to `untrusted` before loading.
                 demoted = await self._repository.demote_unconfigured_devices(
                     [device.mac for device in self._config.devices]
                 )
                 if demoted > 0:
                     logger.info(
-                        "%d dispositivos ausentes de config.yaml degradados a untrusted",
+                        "Demoted %d devices removed from config.yaml to untrusted",
                         demoted,
                     )
                 pruned_baselines = await self._repository.prune_orphan_iot_baselines(
@@ -169,15 +169,15 @@ class StateEngine:
                 )
                 if pruned_baselines > 0:
                     logger.info(
-                        "Limpieza de líneas base IoT: %d filas huérfanas eliminadas",
+                        "IoT baseline cleanup: removed %d orphan rows",
                         pruned_baselines,
                     )
                 records = await self._repository.list_devices()
                 for record in records:
-                    # Tras un reinicio o corte eléctrico, un equipo guardado en HOME cuya última
-                    # actividad supera `inactivity_threshold_sec` no se marca AWAY de golpe: se
-                    # restaura en GRACE con una ventana nueva para que Home Assistant mantenga su
-                    # presencia mientras ActiveProber verifica por unicast si sigue en la red.
+                    # After a restart or power outage, a host persisted as `HOME` whose last
+                    # packet is older than `inactivity_threshold_sec` is restored into `GRACE`
+                    # with a fresh window instead of flipping straight to `AWAY`, keeping Home
+                    # Assistant stable while `ActiveProber` verifies reachability via unicast.
                     elapsed_wall = max(0.0, current_time - record.last_seen)
                     if record.state == PresenceState.HOME and elapsed_wall >= inactivity_sec:
                         restored_state = PresenceState.GRACE
@@ -225,13 +225,12 @@ class StateEngine:
                             grace_entered_at=grace_entered_at,
                         )
 
-                # Sincroniza los dispositivos declarados en config.yaml para dar de alta entradas
-                # nuevas y reflejar ediciones de nombre, slug o rol desde el arranque.
+                # Upsert every configured device so newly added entries are persisted and edits to
+                # `name`, `slug`, or `role` take effect immediately on startup. Devices never seen
+                # on the wire keep `first_seen = last_seen = 0.0` until a real packet arrives.
                 for device_cfg in self._config.devices:
                     tracked = self._devices[device_cfg.mac]
-                    ts = tracked.last_seen if tracked.last_seen > 0.0 else current_time
-                    if tracked.first_seen == 0.0:
-                        tracked.first_seen = current_time
+                    ts = tracked.last_seen
                     await self._repository.upsert_device(
                         mac=tracked.mac,
                         timestamp=ts,
@@ -249,10 +248,10 @@ class StateEngine:
                 await self._prune_expired(current_time, mono_now=current_mono)
 
         if self._mqtt_bridge is not None:
-            # Sintetiza las transiciones iniciales hacia MQTT: como `build_presence_envelope`
-            # silencia las transiciones hacia y desde GRACE en operación normal, un equipo
-            # restaurado en GRACE se publica como llegada a HOME para que un broker recién
-            # iniciado reciba el estado efectivo sin esperar tráfico nuevo.
+            # Synthesize initial MQTT state publications: because `build_presence_envelope`
+            # suppresses transitions into/out of `GRACE` during steady-state operation, a device
+            # hydrated in `GRACE` is published as `AWAY -> HOME` so a freshly booted broker
+            # immediately reflects its effective online state without waiting for new traffic.
             for tracked in self._devices.values():
                 if tracked.role == "untrusted":
                     continue
@@ -283,15 +282,15 @@ class StateEngine:
             await self._mqtt_bridge.publish_metrics(self.compute_metrics())
 
     def get_device_state(self, mac: str) -> PresenceState | None:
-        """Retorna el estado FSM actual para una MAC o `None` si no está registrada."""
+        """Return the current FSM state for `mac`, or `None` if untracked."""
         tracked = self._devices.get(normalize_mac(mac))
         return tracked.state if tracked is not None else None
 
     def get_grace_targets(self) -> list[GraceTarget]:
-        """Retorna dispositivos conocidos en GRACE con IP conocida para sondeo activo.
+        """Return known devices in `GRACE` with an IPv4 address eligible for unicast probing.
 
-        Se excluyen los dispositivos `untrusted` para evitar enviar tráfico activo unicast hacia
-        equipos ajenos o invitados de paso.
+        `untrusted` devices are excluded so the daemon never sends active unicast wake packets to
+        guest or neighboring hardware.
         """
         return [
             GraceTarget(mac=tracked.mac, ip=tracked.last_ip, slug=tracked.slug)
@@ -304,7 +303,7 @@ class StateEngine:
         ]
 
     def get_iot_scan_targets(self) -> list[IotScanTarget]:
-        """Retorna IoT en línea (HOME/GRACE) con IP, para port drift y correlación DNS."""
+        """Return online (`HOME`/`GRACE`) IoT devices with known IPs for port and DNS audits."""
         return [
             IotScanTarget(
                 mac=tracked.mac,
@@ -322,10 +321,10 @@ class StateEngine:
         ]
 
     def compute_metrics(self) -> MetricsSummary:
-        """Calcula el conteo de dispositivos en línea (estados HOME y GRACE).
+        """Compute counts of online devices across `HOME` and `GRACE` states.
 
-        El gateway configurado (`network.gateway_mac`) cuenta como `infra` aunque no figure en
-        `devices`: es infraestructura conocida, no un dispositivo sin identificar.
+        The configured gateway (`network.gateway_mac`) is counted under `infra` even if omitted
+        from `devices`, because it is known infrastructure rather than an unidentified host.
         """
         gateway_mac = self._config.network.gateway_mac
         persons_home = 0
@@ -357,22 +356,22 @@ class StateEngine:
         )
 
     async def process_event(self, event: NetworkEvent) -> StateTransition | None:
-        """Procesa un NetworkEvent y retorna StateTransition si cambió el estado interno."""
+        """Process a `NetworkEvent` and return a `StateTransition` if internal state changed."""
         forged = event.is_forged_arp(self._arp_proxy_macs)
         batch_ctx = (
             self._repository.batch() if self._repository is not None else contextlib.nullcontext()
         )
         async with batch_ctx:
             if self._security_monitor is not None:
-                # En tramas legítimas StateEngine persiste el dispositivo inmediatamente abajo;
-                # delegar el upsert evita dos escrituras idénticas en SQLite por cada NEW_DEVICE.
+                # For legitimate frames `StateEngine` upserts the device right below; letting
+                # `SecurityMonitor` skip its redundant upsert avoids writing twice per `NEW_DEVICE`.
                 await self._security_monitor.inspect_event(event, persist_new_device=forged)
 
-            # Una trama ARP cuya MAC declarada (`hwsrc`) no coincide con el emisor Ethernet (y no
-            # proviene de un proxy autorizado) nunca acredita presencia ni sobrescribe `last_ip`.
+            # A forged ARP frame whose `hwsrc` disagrees with the Ethernet source (and is not from
+            # an authorized ARP proxy) must never mark the claimed MAC present or overwrite its IP.
             if forged:
                 logger.debug(
-                    "Trama ARP falsificada ignorada en presencia (hwsrc=%s, frame_mac=%s, ip=%s)",
+                    "Ignored forged ARP frame for presence (hwsrc=%s, frame_mac=%s, ip=%s)",
                     event.mac,
                     event.frame_mac,
                     event.ip,
@@ -456,9 +455,9 @@ class StateEngine:
                 last_ip=tracked.last_ip,
             )
 
-            # Solo se registra `STATE_CHANGE` y se publica en MQTT al llegar desde AWAY. La
-            # recuperación desde GRACE a HOME es histéresis interna frente a Doze: Home Assistant
-            # nunca dejó de verlo presente, así que silenciarla evita ruido en SQLite y MQTT.
+            # Log `STATE_CHANGE` and publish to MQTT only on `AWAY -> HOME`. Recovering from
+            # `GRACE -> HOME` is internal Doze hysteresis: Home Assistant never saw the host leave,
+            # so suppressing it avoids noisy SQLite rows and redundant MQTT traffic.
             if previous_state == PresenceState.AWAY and self._repository is not None:
                 await self._repository.log_event(
                     timestamp=event.timestamp,
@@ -479,7 +478,7 @@ class StateEngine:
             await self._mqtt_bridge.publish_metrics(self.compute_metrics())
 
         logger.info(
-            "Transición %s (%s): %s -> HOME (source=%s, ip=%s)",
+            "Transition %s (%s): %s -> HOME (source=%s, ip=%s)",
             tracked.effective_slug,
             tracked.mac,
             previous_state.value,
@@ -494,7 +493,7 @@ class StateEngine:
         *,
         mono_now: float | None = None,
     ) -> list[StateTransition]:
-        """Evalúa umbrales de inactividad (HOME a GRACE) y expiración de gracia (GRACE a AWAY)."""
+        """Evaluate inactivity (`HOME -> GRACE`) and grace-window expiry (`GRACE -> AWAY`)."""
         current_mono = now if mono_now is None else mono_now
         inactivity_sec = self._config.presence.inactivity_threshold_sec
         transitions: list[StateTransition] = []
@@ -528,7 +527,7 @@ class StateEngine:
                         )
                         tracked.last_persisted_at = tracked.last_seen
                     logger.debug(
-                        "Transición silenciosa %s (%s): HOME -> GRACE",
+                        "Silent transition %s (%s): HOME -> GRACE",
                         tracked.effective_slug,
                         tracked.mac,
                     )
@@ -578,7 +577,7 @@ class StateEngine:
                             grace_period_sec=tracked.grace_period_sec,
                         )
                     logger.info(
-                        "Transición %s (%s): GRACE -> AWAY",
+                        "Transition %s (%s): GRACE -> AWAY",
                         tracked.effective_slug,
                         tracked.mac,
                     )
@@ -592,35 +591,35 @@ class StateEngine:
         return transitions
 
     async def _prune_expired(self, now: float, *, mono_now: float | None = None) -> None:
-        """Aplica la retención de `events_log`, DNS IoT y `untrusted` (arranque y diaria)."""
+        """Enforce retention on `events_log`, IoT DNS baselines, and stale `untrusted` hosts."""
         if self._repository is not None:
             cutoff = now - (self._config.storage.retention_days * _SECONDS_PER_DAY)
             pruned = await self._repository.prune_events(older_than_ts=cutoff)
             if pruned > 0:
-                logger.info("Limpieza de events_log: %d registros expirados eliminados", pruned)
+                logger.info("events_log cleanup: removed %d expired rows", pruned)
             pruned_dns = await self._repository.prune_iot_dns_baseline(older_than_ts=cutoff)
             if pruned_dns > 0:
                 logger.info(
-                    "Limpieza de iot_dns_baseline: %d dominios sin actividad eliminados",
+                    "iot_dns_baseline cleanup: removed %d inactive domains",
                     pruned_dns,
                 )
         evicted = await self._evict_stale_untrusted(now)
         if evicted:
             logger.info(
-                "Limpieza de dispositivos: %d untrusted sin actividad en %d días eliminados",
+                "Device cleanup: evicted %d untrusted MACs inactive for %d days",
                 len(evicted),
                 self._config.storage.untrusted_retention_days,
             )
         self._last_pruned_at = now if mono_now is None else mono_now
 
     async def _evict_stale_untrusted(self, now: float) -> list[str]:
-        """Olvida los `untrusted` en AWAY sin actividad en `untrusted_retention_days`.
+        """Forget `AWAY` `untrusted` MACs inactive longer than `untrusted_retention_days`.
 
-        Las MACs aleatorias de visitas y vecinos crecerían sin límite en un demonio 24/7. Nunca se
-        expulsan los dispositivos de config.yaml ni el gateway, que se sigue como `untrusted`
-        cuando no figura en `devices`. La lista se decide solo aquí y se aplica igual en SQLite,
-        en memoria y en SecurityMonitor: si una copia conservara la MAC, NEW_DEVICE no se
-        volvería a emitir al reaparecer.
+        Randomized MACs from guests and neighbors would otherwise grow without bound in a 24/7
+        daemon. Configured devices and the gateway (tracked as `untrusted` when omitted from
+        `devices`) are never evicted. The eviction list is computed once here and applied
+        consistently across SQLite, `_devices`, and `SecurityMonitor` so all three views stay
+        aligned and a returning MAC emits `NEW_DEVICE` again.
         """
         cutoff = now - (self._config.storage.untrusted_retention_days * _SECONDS_PER_DAY)
         gateway_mac = self._config.network.gateway_mac
@@ -646,7 +645,7 @@ class StateEngine:
         return stale
 
     async def flush_checkpoints(self) -> None:
-        """Persiste en SQLite cualquier actualización reciente de `last_seen` pendiente."""
+        """Persist any pending in-memory `last_seen` updates to SQLite on shutdown."""
         if self._repository is None:
             return
         async with self._repository.batch():
@@ -662,9 +661,9 @@ class StateEngine:
                     tracked.last_persisted_at = tracked.last_seen
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Bucle consumidor de eventos y evaluador de timeouts hasta recibir señal de parada."""
+        """Consume network events and evaluate presence timeouts until `stop_event` is set."""
         logger.info(
-            "StateEngine iniciado (inactivity=%ds, default_grace=%ds, iot_grace=%ds)",
+            "StateEngine started (inactivity=%ds, default_grace=%ds, iot_grace=%ds)",
             self._config.presence.inactivity_threshold_sec,
             self._config.presence.default_grace_period_sec,
             self._config.presence.iot_grace_period_sec,
@@ -689,8 +688,8 @@ class StateEngine:
 
                 if get_task in done and not get_task.cancelled():
                     await self.process_event(get_task.result())
-                    # Vacía un lote acotado antes de evaluar expiraciones para que paquetes ya
-                    # recibidos no queden detrás de un timeout sin bloquear el apagado en ráfagas.
+                    # Drain a bounded batch before evaluating expirations so already-queued packets
+                    # are applied before timeouts fire without delaying shutdown during bursts.
                     for _ in range(_MAX_EVENT_BATCH - 1):
                         if self._event_queue.empty() or stop_event.is_set():
                             break

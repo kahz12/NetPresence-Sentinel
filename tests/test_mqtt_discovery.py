@@ -172,7 +172,7 @@ def sample_config_file(tmp_path: Path) -> Path:
 
 
 def test_ha_discovery_payloads_for_entities() -> None:
-    """Validate HA discovery payloads for `device_tracker`, `binary_sensor`, and `sensor`."""
+    """Validate HA discovery payloads for trackers, sensors, attributes, and action buttons."""
     config = MqttConfig(base_topic="netpresence", discovery_prefix="homeassistant")
     envelopes = build_discovery_envelopes(config, _sample_devices())
     by_topic = {env.topic: json.loads(env.payload) for env in envelopes}
@@ -184,10 +184,16 @@ def test_ha_discovery_payloads_for_entities() -> None:
         "homeassistant/binary_sensor/netpresence_home_server/config",
         "homeassistant/binary_sensor/netpresence_security_alert/config",
         "homeassistant/sensor/netpresence_online_devices/config",
+        "homeassistant/sensor/netpresence_unknown_devices/config",
+        "homeassistant/button/netpresence_clear_alert/config",
+        "homeassistant/button/netpresence_sweep/config",
+        "homeassistant/button/netpresence_reload/config",
+        "homeassistant/button/netpresence_reset_cam_living/config",
     }
 
     tracker = by_topic["homeassistant/device_tracker/netpresence_phone_primary/config"]
     assert tracker["state_topic"] == "netpresence/presence/phone_primary"
+    assert tracker["json_attributes_topic"] == "netpresence/device/phone_primary/attrs"
     assert tracker["payload_home"] == "home"
     assert tracker["payload_not_home"] == "not_home"
     assert tracker["device"]["name"] == "NetPresence Sentinel"
@@ -202,12 +208,14 @@ def test_ha_discovery_payloads_for_entities() -> None:
     iot = by_topic["homeassistant/binary_sensor/netpresence_cam_living/config"]
     assert iot["device_class"] == "connectivity"
     assert iot["state_topic"] == "netpresence/iot/cam_living/state"
+    assert iot["json_attributes_topic"] == "netpresence/device/cam_living/attrs"
     assert iot["payload_on"] == "online"
     assert iot["payload_off"] == "offline"
 
     infra = by_topic["homeassistant/binary_sensor/netpresence_home_server/config"]
     assert infra["device_class"] == "connectivity"
     assert infra["state_topic"] == "netpresence/iot/home_server/state"
+    assert infra["json_attributes_topic"] == "netpresence/device/home_server/attrs"
 
     alert = by_topic["homeassistant/binary_sensor/netpresence_security_alert/config"]
     assert alert["device_class"] == "problem"
@@ -218,6 +226,22 @@ def test_ha_discovery_payloads_for_entities() -> None:
     assert metrics["state_class"] == "measurement"
     assert metrics["state_topic"] == "netpresence/metrics/summary"
     assert metrics["value_template"] == "{{ value_json.online_total }}"
+
+    unknown = by_topic["homeassistant/sensor/netpresence_unknown_devices/config"]
+    assert unknown["unique_id"] == "netpresence_unknown_devices"
+    assert unknown["state_topic"] == "netpresence/metrics/unknown"
+    assert unknown["value_template"] == "{{ value_json.count }}"
+
+    reset_btn = by_topic["homeassistant/button/netpresence_reset_cam_living/config"]
+    assert reset_btn["command_topic"] == "netpresence/cmd/iot/cam_living/reset_baseline"
+    assert reset_btn["payload_press"] == "PRESS"
+
+    # Disabling `commands_enabled` omits all `button` entities while keeping sensors intact.
+    no_cmd_envelopes = build_discovery_envelopes(
+        MqttConfig(commands_enabled=False),
+        _sample_devices(),
+    )
+    assert not any("/button/" in env.topic for env in no_cmd_envelopes)
 
 
 def test_ha_discovery_isolates_multiple_instances_by_base_topic() -> None:
@@ -511,8 +535,8 @@ async def test_retained_ha_birth_message_on_connect_does_not_duplicate_discovery
 async def test_orphan_retained_messages_are_cleared_on_connect() -> None:
     """Clear stale retained discovery configs and device states belonging to this daemon on connect.
 
-    Covers retired devices, role changes (`phone_primary` is now `person`, so its old
-    `binary_sensor` config is stale), and old per-device state topics while leaving active
+    Covers retired devices, role changes (`phone_primary` is configured as `person`, which makes a
+    retained `binary_sensor` config stale), and old per-device state topics while leaving active
     entities, other integrations' discovery payloads, malformed/empty payloads, and live echoes
     untouched.
     """
@@ -1024,3 +1048,228 @@ async def test_connect_and_run_logs_tls_status_and_insecure_warning(
         and "Connected to MQTT broker 192.168.1.10:8883 (TLS)" in record.message
         for record in caplog.records
     )
+
+
+async def test_mqtt_device_attrs_deduplication_and_unknown_devices_cap() -> None:
+    """Suppress redundant attribute publishes and cap unknown-device lists at 10 entries."""
+    bridge = MqttBridge(MqttConfig(), devices=_sample_devices())
+    attrs = {
+        "mac": "aa:bb:cc:dd:ee:10",
+        "ip": "192.168.1.50",
+        "ipv6": "2001:db8::50",
+        "vendor": "Apple",
+        "hostname": "iphone",
+        "model": "Apple iPhone (iPhone15,2)",
+        "os_hint": "iOS",
+        "services": ["_airplay._tcp"],
+    }
+    await bridge.publish_device_attrs("phone_primary", attrs)
+    assert bridge.outbound_pending == 1
+    # Identical payload does not enqueue a duplicate publish.
+    await bridge.publish_device_attrs("phone_primary", dict(attrs))
+    assert bridge.outbound_pending == 1
+    # Changing any attribute field publishes the updated JSON once.
+    await bridge.publish_device_attrs("phone_primary", {**attrs, "ip": "192.168.1.55"})
+    assert bridge.outbound_pending == 2
+
+    # `publish_unknown_devices` caps attribute entries at 10 while reporting full `count`.
+    entries = [{"mac": f"02:00:00:00:00:{i:02x}", "ip": f"192.168.1.{100 + i}"} for i in range(15)]
+    await bridge.publish_unknown_devices(15, entries)
+    assert bridge.outbound_pending == 3
+    # Identical unknown-devices payload is deduplicated.
+    await bridge.publish_unknown_devices(15, entries)
+    assert bridge.outbound_pending == 3
+    stored = json.loads(bridge._latest_state_by_topic[bridge.unknown_devices_topic].payload)
+    assert stored["count"] == 15
+    assert len(stored["devices"]) == 10
+
+
+async def test_mqtt_commands_live_only_orphan_buttons_and_hot_update() -> None:
+    """Accept live button presses, reject retained replays, and clean up stale buttons/attrs."""
+    created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
+    executed: asyncio.Queue[tuple[str, str | None]] = asyncio.Queue()
+
+    def factory(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
+        client = FakeMqttClient(will)
+        created.put_nowait(client)
+        return client
+
+    async def on_command(action: str, slug: str | None) -> None:
+        executed.put_nowait((action, slug))
+
+    bridge = MqttBridge(
+        MqttConfig(commands_enabled=True),
+        devices=_sample_devices(),
+        client_factory=factory,
+        command_handler=on_command,
+    )
+    stop_event = asyncio.Event()
+    runner = asyncio.create_task(bridge.connect_and_run(stop_event))
+    client = await asyncio.wait_for(created.get(), timeout=1.0)
+    await asyncio.wait_for(client.online_published.get(), timeout=1.0)
+
+    assert ("netpresence/cmd/#", 1) in client.subscribed
+
+    # Retained `PRESS` command is strictly ignored to prevent reconnect loops.
+    client.push_message("netpresence/cmd/sweep", b"PRESS", retain=True)
+    # Non-IoT slug for `reset_baseline` is ignored.
+    client.push_message("netpresence/cmd/iot/phone_primary/reset_baseline", b"PRESS", retain=False)
+    # Live valid commands execute in order.
+    client.push_message("netpresence/cmd/clear_alert", b"PRESS", retain=False)
+    client.push_message("netpresence/cmd/iot/cam_living/reset_baseline", b"PRESS", retain=False)
+    client.push_message("netpresence/cmd/reload", b"PRESS", retain=False)
+
+    got = [await asyncio.wait_for(executed.get(), timeout=1.0) for _ in range(3)]
+    assert set(got) == {
+        ("clear_alert", None),
+        ("reset_baseline", "cam_living"),
+        ("reload", None),
+    }
+
+    # Stale retained button discovery and device attrs are cleared as orphans.
+    own_device = {"identifiers": ["netpresence_sentinel"], "name": "NetPresence Sentinel"}
+    client.push_message(
+        "homeassistant/button/netpresence_reset_retired_cam/config",
+        json.dumps({"unique_id": "netpresence_btn_reset_retired_cam", "device": own_device}),
+        retain=True,
+    )
+    client.push_message(
+        "netpresence/device/retired_cam/attrs", '{"mac":"aa:bb:cc:dd:ee:99"}', retain=True
+    )
+    cleared_targets = {
+        "homeassistant/button/netpresence_reset_retired_cam/config",
+        "netpresence/device/retired_cam/attrs",
+    }
+    while cleared_targets:
+        topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
+        if payload == "":
+            cleared_targets.discard(topic)
+
+    # `update_configuration` removes retired IoT entity + button + attrs without disconnecting.
+    remaining = [dev for dev in _sample_devices() if dev.slug != "cam_living"]
+    await bridge.update_configuration(MqttConfig(commands_enabled=True), remaining)
+    removed = {
+        "homeassistant/binary_sensor/netpresence_cam_living/config",
+        "homeassistant/button/netpresence_reset_cam_living/config",
+        "netpresence/iot/cam_living/state",
+        "netpresence/device/cam_living/attrs",
+    }
+    while removed:
+        topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
+        if payload == "":
+            removed.discard(topic)
+
+    stop_event.set()
+    await asyncio.wait_for(runner, timeout=1.0)
+
+
+async def test_run_daemon_executes_mqtt_clear_alert_sweep_and_reset_baseline(
+    tmp_path: Path,
+) -> None:
+    """Exercise live MQTT buttons end-to-end inside `run_daemon`."""
+    db_path = tmp_path / "cmd_daemon.db"
+    cfg_path = tmp_path / "cmd_config.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "network:",
+                "  gateway_ip: '192.168.1.1'",
+                "  gateway_mac: 'aa:bb:cc:dd:ee:01'",
+                "presence:",
+                "  sweep_enabled: false",
+                "storage:",
+                f"  db_path: '{db_path.as_posix()}'",
+                "mqtt:",
+                "  host: '127.0.0.1'",
+                "  reconnect_initial_sec: 0.01",
+                "  reconnect_max_sec: 0.02",
+                "  commands_enabled: true",
+                "security:",
+                "  port_drift_enabled: false",
+                "devices:",
+                "  - mac: 'aa:bb:cc:dd:ee:20'",
+                "    slug: 'cam_living'",
+                "    name: 'Living Room Camera'",
+                "    role: 'iot'",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    async with DeviceRepository(db_path) as repo:
+        await repo.save_iot_port_baseline("aa:bb:cc:dd:ee:20", {80, 554}, 1000.0)
+
+    created: asyncio.Queue[FakeMqttClient] = asyncio.Queue()
+    sniffer_callbacks: list[Callable[[Any], None]] = []
+    sweep_called = asyncio.Event()
+
+    class _CmdFakeSniffer:
+        def __init__(
+            self, on_packet: Callable[[Any], None], on_started: Callable[[], None]
+        ) -> None:
+            self._on_packet = on_packet
+            self._on_started = on_started
+            self.running = False
+            self.exception: Exception | None = None
+
+        def start(self) -> None:
+            self.running = True
+            sniffer_callbacks.append(self._on_packet)
+            self._on_started()
+
+        def stop(self, join: bool = True) -> None:
+            self.running = False
+
+    async def fake_sweep(_ips: Sequence[str]) -> list[tuple[str, str]]:
+        sweep_called.set()
+        return []
+
+    def make_client(_cfg: MqttConfig, will: aiomqtt.Will) -> MqttClientProtocol:
+        cli_inst = FakeMqttClient(will)
+        created.put_nowait(cli_inst)
+        return cli_inst
+
+    stop_event = asyncio.Event()
+    daemon_task = asyncio.create_task(
+        run_daemon(
+            cfg_path,
+            stop_event=stop_event,
+            client_factory=make_client,
+            sniffer_factory=lambda _c, cb, st: _CmdFakeSniffer(cb, st),
+            sweep_transport=fake_sweep,
+        )
+    )
+    client = await asyncio.wait_for(created.get(), timeout=1.0)
+    await asyncio.wait_for(client.online_published.get(), timeout=1.0)
+
+    # Trigger an alert via unknown MAC, wait for `ON`, then clear via `cmd/clear_alert`.
+    sniffer_callbacks[0](
+        Ether(src="02:aa:bb:cc:dd:77", dst="ff:ff:ff:ff:ff:ff")
+        / ARP(op=1, hwsrc="02:aa:bb:cc:dd:77", psrc="192.168.1.77", pdst="192.168.1.1")
+    )
+    while True:
+        topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
+        if topic == "netpresence/security/alert/state" and payload == "ON":
+            break
+
+    client.push_message("netpresence/cmd/clear_alert", b"PRESS", retain=False)
+    while True:
+        topic, payload = await asyncio.wait_for(client.topic_published.get(), timeout=1.0)
+        if topic == "netpresence/security/alert/state" and payload == "OFF":
+            break
+
+    # Trigger manual subnet sweep and IoT baseline reset via MQTT buttons.
+    client.push_message("netpresence/cmd/sweep", b"PRESS", retain=False)
+    await asyncio.wait_for(sweep_called.wait(), timeout=1.0)
+
+    client.push_message("netpresence/cmd/iot/cam_living/reset_baseline", b"PRESS", retain=False)
+    for _ in range(50):
+        async with DeviceRepository(db_path, read_only=True) as ro_repo:
+            has_baseline, _ports, _ts = await ro_repo.get_iot_port_baseline("aa:bb:cc:dd:ee:20")
+        if not has_baseline:
+            break
+        await asyncio.sleep(0.02)
+    assert has_baseline is False
+
+    stop_event.set()
+    await asyncio.wait_for(daemon_task, timeout=1.0)

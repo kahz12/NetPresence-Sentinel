@@ -202,15 +202,9 @@ class DnsLogCollector:
         self._monotonic: Callable[[], float] = monotonic_clock or (
             time.monotonic if clock is time.time else clock
         )
-        auth = (
-            httpx.BasicAuth(config.username, config.password or "")
-            if config.provider == "adguard" and config.username
-            else None
-        )
         self._client = httpx.AsyncClient(
             timeout=request_timeout_sec,
             transport=transport,
-            auth=auth,
         )
         self._closed = False
         self._pihole_sid: str | None = None
@@ -227,6 +221,11 @@ class DnsLogCollector:
         """Signatures `(client_ip, domain, query_type)` already seen at the current cursor."""
         return frozenset(self._seen_at_cursor)
 
+    def update_config(self, config: DnsConfig) -> None:
+        """Apply updated DNS resolver URL, credentials, and poll interval live."""
+        self._config = config
+        self._pihole_sid = None
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -239,9 +238,15 @@ class DnsLogCollector:
         await self.close()
 
     async def _fetch_adguard(self) -> list[DnsQueryEntry]:
+        auth = (
+            httpx.BasicAuth(self._config.username, self._config.password or "")
+            if self._config.username
+            else None
+        )
         response = await self._client.get(
             f"{self._config.base_url}/control/querylog",
             params={"limit": self._config.query_limit},
+            auth=auth,
         )
         response.raise_for_status()
         body = response.json()

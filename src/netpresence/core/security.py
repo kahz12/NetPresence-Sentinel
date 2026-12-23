@@ -1,4 +1,4 @@
-"""Layer 2/3 defensive security rules: unknown MACs, IP spoofing, ARP anomalies, and port drift."""
+"""Layer 2/3 defensive security rules: unknown MACs, IPv4/IPv6 spoofing, rogue DHCP/RA, and IoT."""
 
 import asyncio
 import contextlib
@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from netpresence.bridge.mqtt_client import MqttBridge
-from netpresence.bridge.notifier import TelegramNotifier
+from netpresence.bridge.notifier import AlertNotifierProtocol
 from netpresence.config import AppConfig
 from netpresence.models import (
     DnsQueryEntry,
@@ -29,15 +29,17 @@ from netpresence.storage.repository import DeviceRepository
 logger = logging.getLogger(__name__)
 
 _HEX_CHARS = frozenset("0123456789abcdef")
+_MAX_DYNAMIC_IP_OWNERS = 4096
 
 PortScanner = Callable[[str, Sequence[int]], Awaitable[set[int]]]
 IotTargetsProvider = Callable[[], Sequence[IotScanTarget]]
 HostBindingProvider = Callable[[], tuple[str, str] | None]
+HostBindingsProvider = Callable[[], tuple[tuple[str, ...], str] | None]
 
 
 @dataclass(slots=True)
 class _IpOwner:
-    """MAC currently associated with an IPv4 address: declared in config (`static`) or learned."""
+    """MAC currently associated with an IPv4 or IPv6 address (static in config or learned)."""
 
     mac: str
     last_seen: float = 0.0
@@ -105,6 +107,39 @@ def _is_ignored_domain(domain: str, ignored_suffixes: Sequence[str]) -> bool:
     )
 
 
+def _matches_allowed_domain(domain: str, allowed_patterns: Sequence[str]) -> bool:
+    """Match a normalized DNS name against exact or `*.suffix.tld` allow-list entries."""
+    normalized = domain.strip().rstrip(".").lower()
+    for pattern in allowed_patterns:
+        if pattern.startswith("*."):
+            if normalized.endswith(pattern[1:]):
+                return True
+        elif normalized == pattern:
+            return True
+    return False
+
+
+def _partition_dhcp_allowlist(
+    entries: Sequence[str],
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Split `authorized_dhcp_servers` entries into `(macs, ipv4s, ipv6s)`."""
+    macs: set[str] = set()
+    ipv4s: set[str] = set()
+    ipv6s: set[str] = set()
+    for entry in entries:
+        try:
+            macs.add(normalize_mac(entry))
+            continue
+        except ValueError:
+            pass
+        addr = ipaddress.ip_address(entry)
+        if isinstance(addr, ipaddress.IPv4Address):
+            ipv4s.add(str(addr))
+        else:
+            ipv6s.add(str(addr))
+    return frozenset(macs), frozenset(ipv4s), frozenset(ipv6s)
+
+
 async def _check_tcp_port(ip: str, port: int, *, connect_timeout_sec: float) -> bool:
     """Attempt an asynchronous TCP handshake and close immediately when the port accepts."""
     try:
@@ -148,10 +183,11 @@ class SecurityMonitor:
         *,
         repository: DeviceRepository | None = None,
         mqtt_bridge: MqttBridge | None = None,
-        notifier: TelegramNotifier | None = None,
+        notifier: AlertNotifierProtocol | None = None,
         port_scanner: PortScanner | None = None,
         iot_targets_provider: IotTargetsProvider | None = None,
         host_binding_provider: HostBindingProvider | None = None,
+        host_bindings_provider: HostBindingsProvider | None = None,
         alert_cooldown_sec: float = 60.0,
         ip_conflict_window_sec: float = 60.0,
         arp_storm_threshold: int = 100,
@@ -169,6 +205,7 @@ class SecurityMonitor:
         self._port_scanner: PortScanner = port_scanner or default_tcp_port_scanner
         self._iot_targets_provider = iot_targets_provider
         self._host_binding_provider = host_binding_provider
+        self._host_bindings_provider = host_bindings_provider
         self._alert_cooldown_sec = alert_cooldown_sec
         self._ip_conflict_window_sec = ip_conflict_window_sec
         self._arp_storm_threshold = arp_storm_threshold
@@ -186,32 +223,79 @@ class SecurityMonitor:
         if config.network.gateway_mac is not None:
             self._known_macs.add(config.network.gateway_mac)
 
-        # Current MAC owner for each IPv4 address. Declared static entries (gateway and
-        # `devices[].static_ip`) never expire. Dynamically learned entries are restricted to
-        # `network.subnet` (bounding memory) and expire after `ip_conflict_window_sec` of silence
-        # so legitimate DHCP lease reassignments happen without false alerts.
-        self._ip_owners: dict[str, _IpOwner] = {
-            device.static_ip: _IpOwner(mac=device.mac, static=True)
-            for device in config.devices
-            if device.static_ip is not None
-        }
-        self._owner_names: dict[str, str] = {device.mac: device.slug for device in config.devices}
-        if config.network.gateway_mac is not None:
-            self._ip_owners[config.network.gateway_ip] = _IpOwner(
-                mac=config.network.gateway_mac,
-                static=True,
-            )
-            self._owner_names.setdefault(config.network.gateway_mac, "gateway")
+        # Dual-stack MAC ownership table (`IPv4` + `IPv6`). Declared static entries (gateway,
+        # `devices[].static_ip`, `devices[].static_ipv6`, and the gateway's link-local IPv6) never
+        # expire. Dynamically learned entries expire after `ip_conflict_window_sec` of silence so
+        # legitimate DHCP lease reassignments and SLAAC address changes happen without noise.
+        self._ip_owners: dict[str, _IpOwner] = {}
+        self._owner_names: dict[str, str] = {}
+        self._expected_ports: dict[str, frozenset[int]] = {}
+        self._allowed_domains: dict[str, tuple[str, ...]] = {}
         self._subnet = ipaddress.IPv4Network(config.network.subnet)
-        self._arp_proxy_macs = frozenset(config.security.arp_proxy_macs)
+        self._arp_proxy_macs: frozenset[str] = frozenset()
+        self._explicit_dhcp_macs: frozenset[str] = frozenset()
+        self._explicit_dhcp_ipv4s: frozenset[str] = frozenset()
+        self._explicit_dhcp_ipv6s: frozenset[str] = frozenset()
+        self._authorized_ra_routers: frozenset[str] = frozenset()
+        self._apply_policy_config(config)
 
         self._last_alert_at: dict[tuple[str, str], float] = {}
+        self._alert_counts: Counter[tuple[str, str]] = Counter()
         self._arp_timestamps: dict[str, deque[float]] = {}
         self._last_port_scan_at: dict[str, float] = {}
         # In-memory baseline mirrors used when `SecurityMonitor` runs without a `DeviceRepository`
         # (for instance in isolated unit tests), matching SQLite's cumulative semantics.
         self._memory_baselines: dict[str, set[int]] = {}
         self._memory_dns_baselines: dict[str, tuple[float, set[str]]] = {}
+
+    def _apply_policy_config(self, config: AppConfig) -> None:
+        """Rebuild static IPv4/IPv6 owners, DHCP/RA allow-lists, and strict IoT policy maps."""
+        self._config = config
+        self._subnet = ipaddress.IPv4Network(config.network.subnet)
+        self._arp_proxy_macs = frozenset(config.security.arp_proxy_macs)
+        (
+            self._explicit_dhcp_macs,
+            self._explicit_dhcp_ipv4s,
+            self._explicit_dhcp_ipv6s,
+        ) = _partition_dhcp_allowlist(config.security.authorized_dhcp_servers)
+
+        ra_routers = set(config.security.authorized_ra_routers)
+        if config.network.gateway_mac is not None:
+            ra_routers.add(config.network.gateway_mac)
+        self._authorized_ra_routers = frozenset(ra_routers)
+
+        # Preserve dynamic entries while rebuilding all static ownership bindings from config.
+        dynamic_owners = {
+            addr: owner for addr, owner in self._ip_owners.items() if not owner.static
+        }
+        self._ip_owners = dynamic_owners
+        self._owner_names = {device.mac: device.slug for device in config.devices}
+        self._expected_ports = {}
+        self._allowed_domains = {}
+
+        for device in config.devices:
+            self._known_macs.add(device.mac)
+            if device.static_ip is not None:
+                self._ip_owners[device.static_ip] = _IpOwner(mac=device.mac, static=True)
+            if device.static_ipv6 is not None:
+                self._ip_owners[device.static_ipv6] = _IpOwner(mac=device.mac, static=True)
+            if device.expected_ports is not None:
+                self._expected_ports[device.mac] = frozenset(device.expected_ports)
+            if device.allowed_domains is not None:
+                self._allowed_domains[device.mac] = device.allowed_domains
+
+        if config.network.gateway_mac is not None:
+            self._known_macs.add(config.network.gateway_mac)
+            self._ip_owners[config.network.gateway_ip] = _IpOwner(
+                mac=config.network.gateway_mac,
+                static=True,
+            )
+            self._owner_names.setdefault(config.network.gateway_mac, "gateway")
+
+    def reload_config(self, config: AppConfig) -> None:
+        """Apply updated security policies and device bindings live without restarting."""
+        self._apply_policy_config(config)
+        self.refresh_host_binding()
 
     def set_iot_targets_provider(self, provider: IotTargetsProvider) -> None:
         """Attach the provider returning online IoT targets for scheduled port and DNS audits."""
@@ -221,13 +305,28 @@ class SecurityMonitor:
         """Attach the provider returning this host's own `(ip, mac)`, which the sniffer filters."""
         self._host_binding_provider = provider
 
+    def set_host_bindings_provider(self, provider: HostBindingsProvider) -> None:
+        """Attach the provider returning all `(ips, mac)` bindings (IPv4 + IPv6) on this host."""
+        self._host_bindings_provider = provider
+
     async def initialize(self) -> None:
-        """Hydrate previously seen MACs and IoT port-scan timestamps from SQLite."""
+        """Hydrate previously seen MACs, gateway link-local IPv6, and IoT port-scan timestamps."""
         if self._repository is None:
             return
+        gateway_mac = self._config.network.gateway_mac
         records = await self._repository.list_devices()
         for record in records:
             self._known_macs.add(record.mac)
+            if (
+                gateway_mac is not None
+                and record.mac == gateway_mac
+                and record.ipv6_link_local is not None
+                and record.ipv6_link_local not in self._ip_owners
+            ):
+                self._ip_owners[record.ipv6_link_local] = _IpOwner(
+                    mac=gateway_mac,
+                    static=True,
+                )
         self._last_port_scan_at.update(await self._repository.list_iot_last_scans())
 
     def _resolve_event_mono(self, event: NetworkEvent) -> float:
@@ -280,27 +379,70 @@ class SecurityMonitor:
                 del self._ip_owners[ip]
 
     def refresh_host_binding(self, now: float | None = None) -> None:
-        """Register the local host as the active owner of its current capture-interface IPv4.
+        """Register the local host as active owner of its capture-interface IPv4/IPv6 addresses.
 
-        Sentinel reads its own interface address directly from the kernel, so it supersedes any
-        dynamically learned owner for that IP. Explicit static IPs in `config.yaml` still take
+        Sentinel reads its own interface addresses directly from the kernel, so they supersede any
+        dynamically learned owner for those IPs. Explicit static IPs in `config.yaml` still take
         precedence.
         """
-        binding = self._host_binding_provider() if self._host_binding_provider else None
-        if binding is None:
-            return
-        ip, mac = binding
         current = self._monotonic() if now is None else now
+        ips: tuple[str, ...] = ()
+        mac: str | None = None
+
+        if self._host_bindings_provider is not None:
+            multi = self._host_bindings_provider()
+            if multi is not None:
+                ips, mac = multi
+        elif self._host_binding_provider is not None:
+            single = self._host_binding_provider()
+            if single is not None:
+                ip, mac = single
+                ips = (ip,)
+
+        if mac is None or not ips:
+            return
         self._owner_names.setdefault(mac, "sentinel")
-        owner = self._ip_owners.get(ip)
-        if owner is None or not owner.static:
-            self._ip_owners[ip] = _IpOwner(mac=mac, last_seen=current)
+        for ip in ips:
+            owner = self._ip_owners.get(ip)
+            if owner is None or not owner.static:
+                self._ip_owners[ip] = _IpOwner(mac=mac, last_seen=current)
 
     def forget_macs(self, macs: Iterable[str]) -> None:
         """Remove evicted MACs from `_known_macs` so returning hosts emit `NEW_DEVICE` again."""
         self._known_macs.difference_update(macs)
 
+    @property
+    def alert_counts(self) -> dict[tuple[str, str], int]:
+        """Cumulative count of emitted alerts keyed by `(event_type, severity)`."""
+        return dict(self._alert_counts)
+
+    async def clear_alert_now(self) -> None:
+        """Immediately clear the Home Assistant security alert sensor."""
+        self._alert_raised_at = None
+        if self._mqtt_bridge is not None:
+            await self._mqtt_bridge.clear_alert()
+        logger.info("Security alert sensor cleared manually")
+
+    async def reset_iot_device_baseline(self, mac: str) -> tuple[int, int]:
+        """Reset port and DNS baselines in both SQLite and memory for `mac`."""
+        normalized_mac = normalize_mac(mac)
+        ports_removed = 0
+        dns_removed = 0
+        if self._repository is not None:
+            ports_removed, dns_removed = await self._repository.reset_iot_baselines(normalized_mac)
+        self._last_port_scan_at.pop(normalized_mac, None)
+        self._memory_baselines.pop(normalized_mac, None)
+        self._memory_dns_baselines.pop(normalized_mac, None)
+        logger.info(
+            "Reset IoT baselines for %s (%d port rows, %d DNS rows deleted)",
+            normalized_mac,
+            ports_removed,
+            dns_removed,
+        )
+        return ports_removed, dns_removed
+
     async def _dispatch_alert(self, alert: SecurityAlert) -> None:
+        self._alert_counts[(alert.event_type, alert.severity)] += 1
         if self._repository is not None:
             await self._repository.log_event(
                 timestamp=alert.timestamp,
@@ -317,8 +459,9 @@ class SecurityMonitor:
             await self._mqtt_bridge.publish_alert(alert)
             self._alert_raised_at = self._monotonic()
         if self._notifier is not None:
-            # `TelegramNotifier` filters by severity and `notify_event_types` and delivers
-            # asynchronously so slow outbound HTTP calls never stall presence processing.
+            # `enqueue_alert` only queues: the notifier applies its own severity and
+            # `notify_event_types` filters and delivers from a background task, so slow outbound
+            # HTTP calls never stall presence processing.
             self._notifier.enqueue_alert(alert)
 
         logger.warning(
@@ -354,7 +497,7 @@ class SecurityMonitor:
         *,
         event_mono: float,
     ) -> SecurityAlert | None:
-        """Emit `ARP_MAC_MISMATCH` when ARP `hwsrc` disagrees with the Ethernet source address."""
+        """Emit `ARP_MAC_MISMATCH` when ARP/NDP inner MAC disagrees with the Ethernet source."""
         if event.frame_mac is None or not self._is_forged_frame(event):
             return None
         # Cooldown is keyed on the L2 frame sender so an unlisted Wi-Fi repeater rewriting traffic
@@ -365,8 +508,9 @@ class SecurityMonitor:
             severity="WARNING",
             event_type="ARP_MAC_MISMATCH",
             mac=event.mac,
-            ip=event.ip,
+            ip=event.ip or event.ipv6 or event.ipv6_link_local,
             details={
+                "protocol": event.source,
                 "arp_mac": event.mac,
                 "frame_mac": event.frame_mac,
                 "frame_vendor": lookup_vendor(event.frame_mac),
@@ -375,59 +519,211 @@ class SecurityMonitor:
             timestamp=event.timestamp,
         )
 
-    def _check_ip_owner(
+    def _check_rogue_ra(
         self,
         event: NetworkEvent,
         *,
         event_mono: float,
     ) -> SecurityAlert | None:
-        """Emit `IP_SPOOF` when an ARP claims another MAC's IPv4, and maintain dynamic IP owners.
-
-        Two ownership tiers exist: static IPs configured in `config.yaml`, which never expire and
-        trigger `CRITICAL` alerts, and dynamically learned IPs whose previous owner was active
-        within `ip_conflict_window_sec`, which trigger `WARNING` (`live_conflict`). Once a
-        dynamic owner has been quiet past that window, ownership transfers silently to accommodate
-        normal DHCP lease reuse.
-        """
-        if event.ip is None:
+        """Emit `ROGUE_RA` (`CRITICAL`) for an unauthorized IPv6 Router Advertisement."""
+        if not event.is_router_advertisement or not self._authorized_ra_routers:
             return None
-        owner = self._ip_owners.get(event.ip)
-        forged = self._is_forged_frame(event)
+        sender_mac = event.frame_mac or event.mac
+        if sender_mac in self._authorized_ra_routers and event.mac in self._authorized_ra_routers:
+            return None
+        if not self._cooldown_ready("ROGUE_RA", sender_mac, event_mono):
+            return None
+        return SecurityAlert(
+            severity="CRITICAL",
+            event_type="ROGUE_RA",
+            mac=sender_mac,
+            ip=event.ipv6_link_local or event.ipv6,
+            details={
+                "router_mac": sender_mac,
+                "advertised_mac": event.mac,
+                "vendor": lookup_vendor(sender_mac),
+                "ipv6_link_local": event.ipv6_link_local,
+                "ipv6": event.ipv6,
+            },
+            timestamp=event.timestamp,
+        )
+
+    def _is_authorized_dhcp_server(
+        self,
+        *,
+        source: str,
+        server_mac: str,
+        server_ip: str | None,
+    ) -> bool:
+        gateway_mac = self._config.network.gateway_mac
+        if server_mac in self._explicit_dhcp_macs:
+            return True
+        if gateway_mac is not None and server_mac == gateway_mac:
+            return True
+        if source == "dhcp":
+            if server_ip is not None and server_ip in self._explicit_dhcp_ipv4s:
+                return True
+            return gateway_mac is None and server_ip == self._config.network.gateway_ip
+        if source == "dhcp6":
+            if server_ip is not None and server_ip in self._explicit_dhcp_ipv6s:
+                return True
+            # Without `gateway_mac` or explicit MAC/IPv6 allow-list entries, Sentinel cannot tell
+            # which DHCPv6 server is legitimate on the segment, so avoid false positives.
+            return not (gateway_mac or self._explicit_dhcp_macs or self._explicit_dhcp_ipv6s)
+        return True
+
+    def _check_rogue_dhcp(
+        self,
+        event: NetworkEvent,
+        *,
+        event_mono: float,
+    ) -> SecurityAlert | None:
+        """Emit `ROGUE_DHCP` (`CRITICAL`) when an unauthorized DHCPv4/v6 server replies on LAN."""
+        if not event.is_dhcp_server_reply:
+            return None
+        server_mac = event.frame_mac or event.mac
+        server_ip = event.ip or event.ipv6_link_local or event.ipv6
+        if self._is_authorized_dhcp_server(
+            source=event.source,
+            server_mac=server_mac,
+            server_ip=server_ip,
+        ):
+            return None
+        if not self._cooldown_ready("ROGUE_DHCP", server_mac, event_mono):
+            return None
+        return SecurityAlert(
+            severity="CRITICAL",
+            event_type="ROGUE_DHCP",
+            mac=server_mac,
+            ip=server_ip,
+            details={
+                "protocol": event.source,
+                "server_mac": server_mac,
+                "server_ip": server_ip,
+                "offered_ip": event.offered_ip,
+                "vendor": lookup_vendor(server_mac),
+            },
+            timestamp=event.timestamp,
+        )
+
+    def _check_single_ip_owner(
+        self,
+        *,
+        addr: str,
+        is_ipv6: bool,
+        is_link_local: bool,
+        event: NetworkEvent,
+        event_mono: float,
+        forged: bool,
+    ) -> SecurityAlert | None:
+        owner = self._ip_owners.get(addr)
         if owner is not None and owner.mac == event.mac:
             if not forged:
                 owner.last_seen = max(owner.last_seen, event_mono)
             return None
 
-        # Only ARP asserts L2->L3 address ownership on the segment. A DHCP REQUEST merely asks for
-        # a preferred IP (often the client's previous lease) that the DHCP server may still deny.
-        if event.source != "arp" or event.mac in self._arp_proxy_macs:
+        # Only ARP (for IPv4) and ICMPv6 NDP (for IPv6) assert L2->L3 address ownership on the
+        # segment. DHCP requests merely ask for preferred leases that a server may still deny.
+        required_source = "ndp" if is_ipv6 else "arp"
+        if event.source != required_source or event.mac in self._arp_proxy_macs:
+            return None
+
+        gateway_mac = self._config.network.gateway_mac
+        if (
+            is_ipv6
+            and is_link_local
+            and not forged
+            and gateway_mac is not None
+            and event.mac == gateway_mac
+            and owner is None
+        ):
+            # Lock the configured gateway's link-local IPv6 as static once observed so subsequent
+            # spoofed Neighbor Advertisements for the gateway trigger `CRITICAL` `IP_SPOOF`.
+            self._ip_owners[addr] = _IpOwner(mac=gateway_mac, last_seen=event_mono, static=True)
             return None
 
         if owner is None or (
             not owner.static and (event_mono - owner.last_seen) >= self._ip_conflict_window_sec
         ):
-            if not forged and ipaddress.IPv4Address(event.ip) in self._subnet:
-                self._ip_owners[event.ip] = _IpOwner(mac=event.mac, last_seen=event_mono)
+            if not forged:
+                if is_ipv6:
+                    if len(self._ip_owners) >= _MAX_DYNAMIC_IP_OWNERS:
+                        self.prune_stale_state(event_mono)
+                    if len(self._ip_owners) < _MAX_DYNAMIC_IP_OWNERS:
+                        self._ip_owners[addr] = _IpOwner(mac=event.mac, last_seen=event_mono)
+                elif ipaddress.IPv4Address(addr) in self._subnet:
+                    self._ip_owners[addr] = _IpOwner(mac=event.mac, last_seen=event_mono)
             return None
 
         # Include the claimed IP in the cooldown key: a man-in-the-middle attacker claims both
         # victims' IPs from the same MAC, and both claims must raise alerts independently.
-        if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{event.ip}", event_mono):
+        if not self._cooldown_ready("IP_SPOOF", f"{event.mac}:{addr}", event_mono):
             return None
+        details: dict[str, object] = {
+            "owner": self._owner_names.get(owner.mac),
+            "expected_mac": owner.mac,
+            "spoofed_mac": event.mac,
+            "reason": "static_ip" if owner.static else "live_conflict",
+            "is_gratuitous_arp": event.is_gratuitous_arp,
+        }
+        if is_ipv6:
+            details["protocol"] = "ndp"
         return SecurityAlert(
             severity="CRITICAL" if owner.static else "WARNING",
             event_type="IP_SPOOF",
             mac=event.mac,
-            ip=event.ip,
-            details={
-                "owner": self._owner_names.get(owner.mac),
-                "expected_mac": owner.mac,
-                "spoofed_mac": event.mac,
-                "reason": "static_ip" if owner.static else "live_conflict",
-                "is_gratuitous_arp": event.is_gratuitous_arp,
-            },
+            ip=addr,
+            details=details,
             timestamp=event.timestamp,
         )
+
+    def _check_ip_owners(
+        self,
+        event: NetworkEvent,
+        *,
+        event_mono: float,
+    ) -> list[SecurityAlert]:
+        """Check IPv4 and IPv6 ownership claims against static and active dynamic bindings."""
+        forged = self._is_forged_frame(event)
+        alerts: list[SecurityAlert] = []
+
+        if event.ip is not None:
+            alert = self._check_single_ip_owner(
+                addr=event.ip,
+                is_ipv6=False,
+                is_link_local=False,
+                event=event,
+                event_mono=event_mono,
+                forged=forged,
+            )
+            if alert is not None:
+                alerts.append(alert)
+
+        if event.ipv6 is not None:
+            alert = self._check_single_ip_owner(
+                addr=event.ipv6,
+                is_ipv6=True,
+                is_link_local=False,
+                event=event,
+                event_mono=event_mono,
+                forged=forged,
+            )
+            if alert is not None:
+                alerts.append(alert)
+
+        if event.ipv6_link_local is not None:
+            alert = self._check_single_ip_owner(
+                addr=event.ipv6_link_local,
+                is_ipv6=True,
+                is_link_local=True,
+                event=event,
+                event_mono=event_mono,
+                forged=forged,
+            )
+            if alert is not None:
+                alerts.append(alert)
+
+        return alerts
 
     async def inspect_event(
         self,
@@ -435,24 +731,27 @@ class SecurityMonitor:
         *,
         persist_new_device: bool = True,
     ) -> list[SecurityAlert]:
-        """Inspect a network event for unknown MACs, ARP spoofing, mismatches, and ARP storms."""
+        """Inspect a network event for unknown MACs, IPv4/IPv6 spoofing, rogue DHCP/RA, storms."""
         event_mono = self._resolve_event_mono(event)
-        alerts: list[SecurityAlert] = [
-            alert
-            for alert in (
-                self._check_arp_mac_mismatch(event, event_mono=event_mono),
-                self._check_ip_owner(event, event_mono=event_mono),
-            )
-            if alert is not None
-        ]
+        alerts: list[SecurityAlert] = []
+
+        for check in (
+            self._check_arp_mac_mismatch(event, event_mono=event_mono),
+            self._check_rogue_ra(event, event_mono=event_mono),
+            self._check_rogue_dhcp(event, event_mono=event_mono),
+        ):
+            if check is not None:
+                alerts.append(check)
+
+        alerts.extend(self._check_ip_owners(event, event_mono=event_mono))
 
         forged = self._is_forged_frame(event)
-        # For forged ARP frames (`hwsrc != Ether.src` outside `arp_proxy_macs`), the true L2
-        # emitter on the wire is `frame_mac` and the claimed `psrc` cannot be trusted. Evaluating
-        # `NEW_DEVICE` and `ARP_STORM` against `sender_mac` prevents bypassing either rule by
-        # rotating fake `hwsrc` addresses.
+        # For forged ARP/NDP frames (`inner_mac != Ether.src` outside `arp_proxy_macs`), the true
+        # L2 emitter on the wire is `frame_mac` and the claimed address cannot be trusted.
+        # Evaluating `NEW_DEVICE` and `ARP_STORM` against `sender_mac` prevents bypassing either
+        # rule by rotating fake inner hardware addresses.
         sender_mac = event.frame_mac if (forged and event.frame_mac is not None) else event.mac
-        sender_ip = None if forged else event.ip
+        sender_ip = None if forged else (event.ip or event.ipv6 or event.ipv6_link_local)
 
         # Unknown devices: the first appearance of a MAC absent from both `config.yaml` and SQLite
         # records it as `untrusted` and raises `NEW_DEVICE` once (until evicted by `StateEngine`
@@ -474,10 +773,15 @@ class SecurityMonitor:
                         timestamp=event.timestamp,
                         role="untrusted",
                         vendor=vendor,
-                        last_ip=sender_ip,
+                        last_ip=None if forged else event.ip,
                         hostname=None if forged else event.hostname,
                         is_randomized=randomized,
                         state=PresenceState.AWAY if forged else PresenceState.HOME,
+                        last_ipv6=None if forged else event.ipv6,
+                        ipv6_link_local=None if forged else event.ipv6_link_local,
+                        device_model=None if forged else event.device_model,
+                        os_hint=None if forged else event.os_hint,
+                        mdns_services=None if forged else event.mdns_services,
                     )
                 details: dict[str, object] = {
                     "is_randomized_mac": randomized,
@@ -485,6 +789,13 @@ class SecurityMonitor:
                     "source": event.source,
                     "hostname": None if forged else event.hostname,
                 }
+                if not forged:
+                    if event.device_model is not None:
+                        details["device_model"] = event.device_model
+                    if event.os_hint is not None:
+                        details["os_hint"] = event.os_hint
+                    if event.mdns_services:
+                        details["mdns_services"] = list(event.mdns_services)
                 if forged:
                     details["forged_arp_mac"] = event.mac
                 alerts.append(
@@ -565,10 +876,36 @@ class SecurityMonitor:
         return alert
 
     async def scan_iot_ports(self, ip: str, mac: str) -> SecurityAlert | None:
-        """Compare open TCP ports on an IoT device against its persisted baseline in SQLite."""
+        """Audit open TCP ports on an IoT device via strict `expected_ports` or learned baseline."""
         normalized_mac = normalize_mac(mac)
         now = self._clock()
         open_ports = await self._port_scanner(ip, self._config.security.monitored_iot_ports)
+        self._last_port_scan_at[normalized_mac] = now
+
+        # Strict per-device policy mode: compare directly against `devices[].expected_ports`
+        # without learning or mutating the allowed set; emit `CRITICAL` on any unexpected port.
+        if normalized_mac in self._expected_ports:
+            expected = self._expected_ports[normalized_mac]
+            unexpected = sorted(open_ports - expected)
+            if not unexpected:
+                return None
+            if not self._cooldown_ready("PORT_DRIFT", normalized_mac, self._monotonic()):
+                return None
+            alert = SecurityAlert(
+                severity="CRITICAL",
+                event_type="PORT_DRIFT",
+                mac=normalized_mac,
+                ip=ip,
+                details={
+                    "reason": "policy_violation",
+                    "new_ports": unexpected,
+                    "open_ports": sorted(open_ports),
+                    "expected_ports": sorted(expected),
+                },
+                timestamp=now,
+            )
+            await self._dispatch_alert(alert)
+            return alert
 
         if self._repository is not None:
             has_baseline, baseline_ports, _last_scan = await self._repository.get_iot_port_baseline(
@@ -579,8 +916,6 @@ class SecurityMonitor:
             has_baseline = normalized_mac in self._memory_baselines
             baseline_ports = set(self._memory_baselines.get(normalized_mac, set()))
             self._memory_baselines[normalized_mac] = baseline_ports | open_ports
-
-        self._last_port_scan_at[normalized_mac] = now
 
         if not has_baseline:
             logger.info(
@@ -649,7 +984,13 @@ class SecurityMonitor:
         if self._iot_targets_provider is None or not queries:
             return []
 
-        ip_to_iot = {target.ip: target for target in self._iot_targets_provider()}
+        ip_to_iot: dict[str, IotScanTarget] = {}
+        for iot_target in self._iot_targets_provider():
+            ip_to_iot[iot_target.ip] = iot_target
+            if iot_target.ipv6 is not None:
+                ip_to_iot[iot_target.ipv6] = iot_target
+            if iot_target.ipv6_link_local is not None:
+                ip_to_iot[iot_target.ipv6_link_local] = iot_target
         if not ip_to_iot:
             return []
 
@@ -672,14 +1013,8 @@ class SecurityMonitor:
         suspicious_suffixes = self._config.dns.suspicious_suffixes
 
         for target, device_entries in grouped.values():
-            # Partition each IoT device's queries into two tiers with distinct handling:
-            # - Intrinsically suspicious domains (tunnel length, risky suffix, or DGA entropy)
-            #   raise `CRITICAL` immediately—even during the learning window—and are excluded from
-            #   `benign_entries` so they can never pollute the device's learned baseline.
-            # - Benign domains populate the baseline during `learning_period_hours`; after that,
-            #   any unseen domains within a poll batch are added to the baseline and coalesced
-            #   into a single per-device cooldown-gated `WARNING` (`new_domain`) so rotating CDN
-            #   hostnames do not cause alert-rearm bursts in MQTT.
+            # Intrinsically suspicious domains (tunnel length, risky suffix, or DGA entropy) raise
+            # `CRITICAL` immediately (even during learning windows) and never enter baselines.
             benign_entries: list[DnsQueryEntry] = []
             for entry in device_entries:
                 suspicious_reason = classify_suspicious_domain(entry.domain, suspicious_suffixes)
@@ -710,6 +1045,41 @@ class SecurityMonitor:
                 benign_entries.append(entry)
 
             if not benign_entries:
+                continue
+
+            # Strict per-device DNS allow-list mode: active immediately with zero learning period
+            # and never auto-learns disallowed domains.
+            if target.mac in self._allowed_domains:
+                allowed = self._allowed_domains[target.mac]
+                disallowed = [
+                    entry
+                    for entry in benign_entries
+                    if not _matches_allowed_domain(entry.domain, allowed)
+                ]
+                if disallowed and self._cooldown_ready(
+                    "DNS_ANOMALY_POLICY",
+                    target.mac,
+                    self._resolve_dns_mono(disallowed[-1]),
+                ):
+                    unique_domains = list(dict.fromkeys(item.domain for item in disallowed))
+                    first = disallowed[0]
+                    alerts.append(
+                        SecurityAlert(
+                            severity="CRITICAL",
+                            event_type="DNS_ANOMALY",
+                            mac=target.mac,
+                            ip=target.ip,
+                            details={
+                                "slug": target.slug,
+                                "domain": unique_domains[0],
+                                "domains": unique_domains,
+                                "query_type": first.query_type,
+                                "blocked_by_resolver": any(item.blocked for item in disallowed),
+                                "reason": "policy_violation",
+                            },
+                            timestamp=disallowed[-1].timestamp,
+                        )
+                    )
                 continue
 
             if self._repository is not None:

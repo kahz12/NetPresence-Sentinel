@@ -317,8 +317,9 @@ correlación DNS y la ruta de la base de datos. Nunca muestra contraseñas ni to
 | `network.interface` | texto | `eth0` | Interfaz donde se captura y se sondea. Lista las interfaces con `ip -br link`. |
 | `network.subnet` | red IPv4 (CIDR) | `192.168.1.0/24` | Subred local que recorre el barrido suave y en la que se vigilan los choques de IP (sección 7.2). Se normaliza: `192.168.1.7/24` pasa a `192.168.1.0/24`. |
 | `network.gateway_ip` | IPv4 | `192.168.1.1` | IP del router. Consúltala con `ip route show default`. |
-| `network.gateway_mac` | MAC | sin valor | MAC real del router. Protege `gateway_ip` como IP fija frente a ARP spoofing, evita que el router aparezca como intruso y lo cuenta como `infra` en las métricas. |
-| `network.bpf_filter` | texto | `arp or (udp and (port 67 or port 68 or port 5353))` | Filtro BPF de captura. Debe seguir incluyendo ARP, DHCP (67 y 68) y mDNS (5353). |
+| `network.gateway_mac` | MAC | sin valor | MAC real del router. Protege `gateway_ip` como IP fija frente a ARP spoofing, ancla las reglas IPv6 `ROGUE_RA` y `ROGUE_DHCP`, evita que el router aparezca como intruso y lo cuenta como `infra` en las métricas. |
+| `network.ipv6_enabled` | booleano | `true` | Activa presencia Dual-Stack IPv6 (NDP/DHCPv6/mDNS-AAAA), sondeo link-local `fe80::` en `GRACE` y detección IPv6 `ROGUE_RA` / NDP spoofing. Amplía automáticamente el filtro BPF por defecto para incluir ICMPv6 tipos 133-136 y DHCPv6. |
+| `network.bpf_filter` | texto | `arp or (udp and (port 67 or port 68 or port 5353))` | Filtro BPF de captura. Si se conserva este valor por defecto con `network.ipv6_enabled: true`, se añaden automáticamente ICMPv6 NDP/RA y DHCPv6. |
 
 Para obtener `gateway_mac` de forma fiable:
 
@@ -371,6 +372,7 @@ mayores, usa una subred más pequeña o `presence.sweep_enabled: false`.
 | `mqtt.keepalive_sec` | entero | `60` | Keepalive MQTT (5 a 3600). El broker publica el LWT si no recibe nada en 1,5 veces este valor. |
 | `mqtt.reconnect_initial_sec` | decimal | `1.0` | Espera inicial antes de reconectar tras perder el broker. |
 | `mqtt.reconnect_max_sec` | decimal | `60.0` | Espera máxima entre reintentos. Debe ser mayor o igual que la inicial. |
+| `mqtt.commands_enabled` | booleano | `true` | Expone botones interactivos `button` en Home Assistant por MQTT (limpiar alerta, barrido de red, recargar configuración y reiniciar línea base IoT). Usa `false` para un MQTT estrictamente de solo publicación. |
 
 Las esperas de reconexión se duplican en cada intento fallido hasta llegar a
 `mqtt.reconnect_max_sec`.
@@ -393,8 +395,8 @@ el nombre DNS del broker en el `subjectAltName` del certificado para mantener
 | `telegram.notify_event_types` | lista | `[]` | Tipos de alerta que también se envían, sea cual sea su severidad. Las alertas `CRITICAL` se envían siempre. |
 
 Valores válidos de `telegram.notify_event_types`: `NEW_DEVICE`, `IP_SPOOF`, `ARP_MAC_MISMATCH`,
-`IOT_OFFLINE`, `PORT_DRIFT`, `ARP_STORM` y `DNS_ANOMALY`. Los duplicados se eliminan y un nombre
-mal escrito impide arrancar. Consulta la sección 9.
+`IOT_OFFLINE`, `PORT_DRIFT`, `ARP_STORM`, `DNS_ANOMALY`, `ROGUE_DHCP` y `ROGUE_RA`. Los duplicados
+se eliminan y un nombre mal escrito impide arrancar. Consulta la sección 9.
 
 ### 4.7 Sección security
 
@@ -407,6 +409,8 @@ mal escrito impide arrancar. Consulta la sección 9.
 | `security.alert_hold_sec` | entero | `300` | Segundos que el sensor de problema permanece en `ON` tras la última alerta (5 a 86400). |
 | `security.monitored_iot_ports` | lista de enteros | `[22, 23, 80, 443, 554, 6668, 8080]` | Puertos TCP que se auditan en los dispositivos `iot`. |
 | `security.arp_proxy_macs` | lista de MAC | `[]` | MAC autorizadas a hablar en nombre de otros equipos: repetidores que reescriben tramas, proxy ARP o equipos con dos interfaces en la misma red. No generan `ARP_MAC_MISMATCH` ni `IP_SPOOF`. |
+| `security.authorized_dhcp_servers` | lista de MAC/IP | `[]` | Servidores DHCP adicionales autorizados a responder en la red además de `network.gateway_ip` / `network.gateway_mac` (por ejemplo Pi-hole o AdGuard DHCP). Cualquier otro servidor DHCP emite `ROGUE_DHCP` (`CRITICAL`). |
+| `security.authorized_ra_routers` | lista de MAC | `[]` | MAC de routers adicionales autorizados a emitir Router Advertisements IPv6 además de `network.gateway_mac`. Cualquier RA no autorizado emite `ROGUE_RA` (`CRITICAL`). |
 
 ### 4.8 Sección dns
 
@@ -437,6 +441,9 @@ Cada elemento de la lista `devices` describe un dispositivo conocido:
 | `devices[].role` | texto | No (por defecto `person`) | `person`, `iot` o `infra` (sección 5.1). |
 | `devices[].grace_period_sec` | entero | No | Periodo de gracia propio; sustituye al del rol. |
 | `devices[].static_ip` | IPv4 | No | IP fija del dispositivo, dentro de `network.subnet` y sin repetir. Si otra MAC la reclama se emite `IP_SPOOF` con severidad `CRITICAL`. |
+| `devices[].static_ipv6` | IPv6 | No | IPv6 fija opcional protegida frente a NDP spoofing (`IP_SPOOF` con severidad `CRITICAL`). Única dentro de `devices`. |
+| `devices[].expected_ports` | lista de enteros | No | Política estricta opcional de puertos abiertos para un dispositivo `iot` (sustituye al aprendizaje automático). Cualquier puerto abierto fuera de la lista emite `PORT_DRIFT` `CRITICAL` y no se auto-aprende. |
+| `devices[].allowed_domains` | lista de patrones | No | Lista blanca estricta opcional de dominios DNS para un dispositivo `iot` (`pool.ntp.org` o comodín `*.vendor.com`, sustituye al periodo de aprendizaje). Cualquier consulta fuera de la lista emite `DNS_ANOMALY` `CRITICAL` y no se auto-aprende. |
 
 ### 4.10 Ejemplo completo
 
@@ -510,6 +517,25 @@ devices:
     name: "Repetidor Wi-Fi"
     role: "infra"
 ```
+
+### 4.11 Sección notifications
+
+| Clave | Tipo | Por defecto | Descripción |
+| :--- | :--- | :--- | :--- |
+| `notifications.quiet_hours` | texto | sin valor | Franja opcional en formato 24 horas (`HH:MM-HH:MM`, por ejemplo `23:00-07:00`) que silencia envíos `INFO` y `WARNING` en Telegram y webhooks. Las alertas `CRITICAL` nunca se silencian. |
+| `notifications.timezone` | texto | hora local | Zona horaria IANA opcional (por ejemplo `Europe/Madrid` o `America/Bogota`) para evaluar `notifications.quiet_hours`. |
+| `notifications.burst_digest_threshold` | entero | `3` | Si llegan más de este número de alertas `NEW_DEVICE` dentro de `notifications.burst_window_sec`, los canales externos reciben un único resumen consolidado. Usa `0` para desactivar la agrupación. |
+| `notifications.burst_window_sec` | decimal | `10.0` | Ventana en segundos para agrupar ráfagas de `NEW_DEVICE` (0 a 300). |
+| `notifications.webhooks` | lista | `[]` | Webhooks HTTP salientes adicionales a Telegram. Cada entrada define `name`, `provider` (`ntfy`, `discord`, `slack` o `generic`), `url`, `token` opcional y `notify_event_types` opcional. |
+
+### 4.12 Sección http
+
+| Clave | Tipo | Por defecto | Descripción |
+| :--- | :--- | :--- | :--- |
+| `http.enabled` | booleano | `false` | Activa el servidor HTTP local opcional de observabilidad (`/healthz`, `/metrics` Prometheus, `/api/*` JSON y mini-panel web offline en `/`). |
+| `http.host` | texto | `127.0.0.1` | Dirección de escucha del servidor HTTP. Escuchar fuera de loopback exige definir `http.auth_token`. |
+| `http.port` | entero | `8787` | Puerto TCP de escucha (1 a 65535). |
+| `http.auth_token` | texto | vacío | Token Bearer exigido para acciones `POST` y para cualquier petición si `http.host` no es loopback. Nunca se escribe en los registros. |
 
 ---
 
@@ -622,10 +648,11 @@ Orphan retained state cleared from broker (netpresence/iot/<slug>/state)
 
 | Fuente | Qué aporta |
 | :--- | :--- |
-| ARP | Cualquier dispositivo que se comunica en la red emite o responde ARP. Es la fuente principal. |
-| DHCP | Al conectarse a la red el dispositivo pide IP; aporta la llegada inmediata y a menudo el nombre del equipo. |
-| mDNS | Teléfonos, altavoces y televisores se anuncian periódicamente; aporta nombres de equipo. |
-| Sondeo (`probe`) | Respuestas a los sondeos en `GRACE` y al barrido suave. |
+| ARP | Cualquier dispositivo IPv4 que se comunica en la red emite o responde ARP. Es la fuente principal en IPv4. |
+| ICMPv6 NDP / RA (`ndp`) | Neighbor Solicitations/Advertisements IPv6 (incluidas sondas DAD) y Router Advertisements, capturando direcciones globales y link-local (`fe80::`). |
+| DHCP / DHCPv6 (`dhcp`, `dhcp6`) | Llegada inmediata al conectarse, nombres de equipo (incluido Client FQDN en DHCPv6) y fingerprinting pasivo de sistema operativo (Option 60 / Option 55). |
+| mDNS | Teléfonos, altavoces, impresoras y televisores anuncian nombres, registros `AAAA`, servicios y modelos de hardware (`TXT` / `PTR` / `SRV`). |
+| Sondeo (`probe`) | Respuestas a los sondeos dual-stack en `GRACE` y al barrido ARP suave. |
 
 El demonio ignora los paquetes que salen de su propia interfaz, para no detectarse a sí mismo.
 
@@ -651,14 +678,15 @@ La llegada, en cambio, es casi instantánea: el teléfono pide IP por DHCP al co
 
 ### 6.3 Sondeo en GRACE
 
-Mientras un dispositivo está en `GRACE`, cada `probe_interval_sec` recibe dos sondeos:
+Mientras un dispositivo está en `GRACE`, cada `probe_interval_sec` recibe sondeos dirigidos:
 
-1. Un paquete UDP al puerto 5353 (consulta mDNS) que despierta la interfaz Wi-Fi de muchos
-   teléfonos en reposo.
-2. Una solicitud ARP dirigida a su MAC.
+1. Si se conoce su IPv4: un paquete UDP al puerto 5353 (consulta mDNS) que despierta la interfaz
+   Wi-Fi de muchos teléfonos en reposo, seguido de una solicitud ARP unicast dirigida a su MAC.
+2. Si `network.ipv6_enabled: true` y el sondeo IPv4 no responde (o el equipo es solo IPv6) y se
+   conoce su dirección link-local (`fe80::`): un ICMPv6 Neighbor Solicitation unicast a su MAC.
 
-Si responde, vuelve a `HOME` sin que Home Assistant vea ningún cambio. Esto evita los falsos
-`not_home` de teléfonos con la pantalla apagada.
+Si cualquiera responde con la MAC esperada, vuelve a `HOME` sin que Home Assistant vea ningún
+cambio. Esto evita los falsos `not_home` de teléfonos con la pantalla apagada.
 
 ### 6.4 Barrido suave
 
@@ -699,13 +727,15 @@ Así, un reinicio del equipo o un corte de luz no provoca avisos de ausencia fal
 
 | Tipo | Severidad | Cuándo se emite | Campos de `details` |
 | :--- | :--- | :--- | :--- |
-| `NEW_DEVICE` | `WARNING` | Aparece por primera vez una MAC que no está en `devices` ni en la base de datos | `is_randomized_mac`, `vendor`, `source`, `hostname` |
-| `IP_SPOOF` | `CRITICAL` o `WARNING` | Un ARP reclama la IP de otro equipo: una IP fija (`CRITICAL`) o una que su dueño usaba hace menos de 60 segundos (`WARNING`) | `owner`, `expected_mac`, `spoofed_mac`, `reason`, `is_gratuitous_arp` |
-| `ARP_MAC_MISMATCH` | `WARNING` | La MAC que declara un ARP no coincide con la de la trama Ethernet que lo transporta | `arp_mac`, `frame_mac`, `frame_vendor`, `is_gratuitous_arp` |
+| `NEW_DEVICE` | `WARNING` | Aparece por primera vez una MAC que no está en `devices` ni en la base de datos | `is_randomized_mac`, `vendor`, `source`, `hostname`, más opcionales `device_model`, `os_hint`, `mdns_services` |
+| `IP_SPOOF` | `CRITICAL` o `WARNING` | Un ARP o ICMPv6 NDP reclama la IPv4/IPv6 de otro equipo: una IP fija o `fe80::` del gateway (`CRITICAL`) o un dueño dinámico activo hace menos de 60 segundos (`WARNING`) | `owner`, `expected_mac`, `spoofed_mac`, `reason`, `is_gratuitous_arp`, opcional `protocol` (`ndp`) |
+| `ARP_MAC_MISMATCH` | `WARNING` | La MAC declarada dentro de un paquete ARP o NDP difiere de la MAC origen de la trama Ethernet | `protocol` (`arp` o `ndp`), `arp_mac`, `frame_mac`, `frame_vendor`, `is_gratuitous_arp` |
+| `ROGUE_DHCP` | `CRITICAL` | Un servidor DHCPv4 o DHCPv6 no autorizado responde (`BOOTREPLY` / `Advertise` / `Reply`) en la LAN | `protocol`, `server_mac`, `server_ip`, `offered_ip`, `vendor` |
+| `ROGUE_RA` | `CRITICAL` | Un equipo no autorizado emite un ICMPv6 Router Advertisement (tipo 134) | `router_mac`, `advertised_mac`, `vendor`, `ipv6_link_local`, `ipv6` |
 | `ARP_STORM` | `WARNING` | Una misma MAC emite 100 o más paquetes ARP en 10 segundos | `packet_count`, `window_sec` |
-| `PORT_DRIFT` | `WARNING` | La auditoría encuentra un puerto abierto nuevo en un dispositivo `iot` | `new_ports`, `open_ports`, `baseline_ports` |
+| `PORT_DRIFT` | `WARNING` o `CRITICAL` | La auditoría detecta un puerto abierto nuevo (`WARNING`), o un puerto fuera de `devices[].expected_ports` (`CRITICAL`, `reason: policy_violation`) | `new_ports`, `open_ports`, `baseline_ports` o `expected_ports`, opcional `reason` |
 | `IOT_OFFLINE` | `WARNING` | Un dispositivo `iot` agota su gracia y pasa a `offline` | `slug`, `last_seen`, `offline_after_sec`, `grace_period_sec` |
-| `DNS_ANOMALY` | `CRITICAL` o `WARNING` | Consulta DNS sospechosa (`CRITICAL`) o dominio nuevo tras el aprendizaje (`WARNING`) | `slug`, `domain`, `query_type`, `blocked_by_resolver`, `reason` |
+| `DNS_ANOMALY` | `CRITICAL` o `WARNING` | Consulta DNS sospechosa o violación estricta de `devices[].allowed_domains` (`CRITICAL`), o dominio nuevo tras el aprendizaje (`WARNING`) | `slug`, `domain`, `query_type`, `blocked_by_resolver`, `reason` |
 
 Toda alerta incluye además la MAC, la IP y la hora.
 
@@ -762,11 +792,21 @@ capturado de forma pasiva.
 
 **PORT_DRIFT.** Cada `port_drift_interval_hours`, el demonio intenta una conexión TCP a cada
 puerto de `monitored_iot_ports` en los dispositivos `iot` que están en `HOME`, con un segundo de
-espera por puerto y una pausa de 50 milisegundos entre puertos. La primera auditoría crea la línea
-base en silencio. Después, un puerto abierto que no estaba en la línea base genera una alerta y
-pasa a formar parte de ella, así que cada puerto nuevo alerta una sola vez. Los puertos que se
-cierran no generan alertas. Un dispositivo en `GRACE` no se audita, porque podría estar dormido y
-daría una línea base vacía.
+espera por puerto y una pausa de 50 milisegundos entre puertos. Cuando no se define
+`devices[].expected_ports`, la primera auditoría crea una línea base acumulativa en silencio y
+cada puerto abierto nuevo genera un `WARNING` una sola vez. Cuando se define
+`devices[].expected_ports` (incluido `[]` para exigir cero puertos abiertos), se aplica modo
+estricto inmediato sin auto-aprendizaje: cualquier puerto abierto fuera de esa lista genera
+`PORT_DRIFT` `CRITICAL` con `reason: policy_violation` en cada auditoría mientras siga abierto. Los
+puertos que se cierran no alertan y los dispositivos en `GRACE` se omiten.
+
+**ROGUE_DHCP y ROGUE_RA.** Cuando llega una respuesta de servidor DHCPv4 (`BOOTREPLY`) o DHCPv6
+(`Advertise`/`Reply`) desde un equipo que no coincide con `network.gateway_mac` /
+`network.gateway_ip` ni con `security.authorized_dhcp_servers`, Sentinel emite `ROGUE_DHCP`
+(`CRITICAL`). Del mismo modo, cualquier Router Advertisement IPv6 (ICMPv6 tipo 134) emitido por una
+MAC fuera de `network.gateway_mac` y `security.authorized_ra_routers` genera `ROGUE_RA`
+(`CRITICAL`). La dirección link-local (`fe80::`) observada del gateway se protege automáticamente
+como estática junto con cualquier `devices[].static_ipv6`.
 
 Un puerto nuevo puede deberse a una actualización de firmware legítima o a un compromiso (por
 ejemplo, Telnet en el puerto 23). Revisa siempre el contexto.
@@ -817,10 +857,12 @@ sus entidades.
 
 | Entidad | Tipo | Identificador único | Estado |
 | :--- | :--- | :--- | :--- |
-| Una por cada `person` | `device_tracker` | `netpresence_tracker_<slug>` | `home` o `not_home` |
-| Una por cada `iot` e `infra` | `binary_sensor` (conectividad) | `netpresence_iot_<slug>` | encendido (`online`) o apagado (`offline`) |
+| Una por cada `person` | `device_tracker` | `netpresence_tracker_<slug>` | `home` o `not_home`, con atributos JSON (`mac`, `ip`, `ipv6`, `vendor`, `hostname`, `model`, `os_hint`, `services`) |
+| Una por cada `iot` e `infra` | `binary_sensor` (conectividad) | `netpresence_iot_<slug>` | encendido (`online`) o apagado (`offline`), con atributos JSON |
 | Security Alert | `binary_sensor` (problema) | `netpresence_security_alert` | `ON` u `OFF`, con los detalles como atributos |
 | Online Devices | `sensor` (medida) | `netpresence_online_devices` | Número de dispositivos en línea, con el desglose como atributos |
+| Unknown Devices | `sensor` (medida) | `netpresence_unknown_devices` | Número de equipos `untrusted` en línea, con hasta los 10 más recientes como atributos |
+| Botones de acción (con `mqtt.commands_enabled: true`) | `button` | `netpresence_btn_clear_alert`, `netpresence_btn_sweep`, `netpresence_btn_reload`, `netpresence_btn_reset_<slug>` | Disparadores en vivo (`retain=false`) para limpiar alertas, lanzar barridos, recargar configuración y reiniciar líneas base IoT |
 
 Todas las entidades pertenecen a un único dispositivo de Home Assistant llamado "NetPresence
 Sentinel". Home Assistant genera cada `entity_id` uniendo el nombre de ese dispositivo y el de la
@@ -832,12 +874,15 @@ entidad, que para los equipos de `devices` es su `name` (no su `slug`):
 | `iot` con `name: "Interruptor del salón"` | `binary_sensor.netpresence_sentinel_interruptor_del_salon` |
 | Security Alert | `binary_sensor.netpresence_sentinel_security_alert` |
 | Online Devices | `sensor.netpresence_sentinel_online_devices` |
+| Unknown Devices | `sensor.netpresence_sentinel_unknown_devices` |
 
 El `entity_id` se fija la primera vez que aparece la entidad. Compruébalo o cámbialo en Ajustes,
 Dispositivos y servicios, MQTT, NetPresence Sentinel.
 
 El sensor "Online Devices" cuenta los dispositivos en `HOME` o `GRACE` y expone como atributos
-`online_total`, `persons_home`, `iot_online`, `infra_online` y `untrusted_online`.
+`online_total`, `persons_home`, `iot_online`, `infra_online` y `untrusted_online`. Los atributos
+por dispositivo (`netpresence/device/<slug>/attrs`) solo se publican cuando cambian realmente el
+estado o los metadatos, evitando inflar el `recorder` de Home Assistant.
 
 ### 8.3 Tópicos MQTT
 
@@ -848,9 +893,15 @@ Con `base_topic: netpresence`:
 | `netpresence/status` | `online` u `offline` (disponibilidad y LWT) | Sí |
 | `netpresence/presence/<slug>` | `home` o `not_home` | Sí |
 | `netpresence/iot/<slug>/state` | `online` u `offline` (roles `iot` e `infra`) | Sí |
+| `netpresence/device/<slug>/attrs` | JSON deduplicado de metadatos (IP, IPv6, fabricante, modelo, OS, servicios mDNS) | Sí |
 | `netpresence/security/alert/state` | `ON` u `OFF` | Sí |
 | `netpresence/security/alert/attrs` | JSON con la última alerta | Sí |
-| `netpresence/metrics/summary` | JSON con las métricas | Sí |
+| `netpresence/metrics/summary` | JSON con el desglose de dispositivos en línea | Sí |
+| `netpresence/metrics/unknown` | JSON con el conteo de `untrusted` en línea y hasta los 10 más recientes | Sí |
+| `netpresence/cmd/clear_alert` | Comando `PRESS` en vivo para limpiar el sensor de alerta | No |
+| `netpresence/cmd/sweep` | Comando `PRESS` en vivo para lanzar un barrido ARP suave | No |
+| `netpresence/cmd/reload` | Comando `PRESS` en vivo para recargar `config.yaml` en caliente | No |
+| `netpresence/cmd/iot/<slug>/reset_baseline` | Comando `PRESS` en vivo para reiniciar líneas base de puertos y DNS de un IoT | No |
 
 Para ver el tráfico en directo:
 
@@ -1066,6 +1117,9 @@ telegram:
 - La cola admite 100 alertas pendientes. Al detenerse, el demonio intenta enviar las pendientes
   durante 5 segundos como máximo.
 - El token nunca aparece en los registros, ni siquiera en los mensajes de error.
+- Canales webhook adicionales (`ntfy`, `discord`, `slack`, `generic` con firma Bearer/HMAC
+  opcional), `quiet_hours` (silencia `WARNING`/`INFO` sin bloquear nunca `CRITICAL`) y el resumen
+  anti-ráfaga de `NEW_DEVICE` se configuran en `notifications` (sección 4.11).
 
 ---
 
@@ -1183,6 +1237,26 @@ docker exec netpresence-sentinel python3 -m netpresence.health /tmp/netpresence.
 El contenedor no se reinicia solo por estar `unhealthy`; el demonio reintenta la captura por su
 cuenta con esperas crecientes. Si sigue `unhealthy`, revisa los registros (sección 13).
 
+**Recarga en caliente (`SIGHUP`).** Tras editar `devices`, `presence`, `security`, `telegram`,
+`notifications` o `http.auth_token` en `config.yaml`, recarga sin reiniciar el demonio:
+
+```bash
+# systemd
+sudo systemctl reload netpresence
+# Docker
+docker kill -s HUP netpresence-sentinel
+```
+
+También puedes disparar la recarga desde el botón `Reload Configuration` de Home Assistant o con
+`POST /api/reload` si el servidor HTTP local está activo. Los errores de YAML se rechazan sin
+interrumpir la configuración en curso; los cambios de transporte (`network.interface`, `mqtt.host`,
+`storage.db_path`, `http.enabled`/`host`/`port`) registran un aviso indicando que requieren
+reinicio completo.
+
+**Servidor HTTP local opcional y Prometheus.** Al activar `http.enabled: true` (sección 4.12),
+Sentinel expone `/healthz`, métricas Prometheus en `/metrics`, `/api/status`, `/api/events`,
+`/api/discover`, acciones `POST` autenticadas y un mini-panel web oscuro offline embebido en `/`.
+
 ### 11.3 Base de datos
 
 La base de datos SQLite (`data/netpresence.db`) contiene:
@@ -1264,7 +1338,9 @@ Ningún dato sale de tu red salvo los mensajes de Telegram.
   `homeassistant/#`. Si el broker está en otra máquina de la LAN, cifra el canal con
   `mqtt.tls_enabled: true`, `mqtt.port: 8883` y `mqtt.ca_cert` para proteger las credenciales y los
   estados de presencia frente a captura pasiva o ARP spoofing.
-- **Exposición.** El demonio no abre ningún puerto de escucha.
+- **Exposición.** El servidor HTTP local opcional está desactivado por defecto
+  (`http.enabled: false`). Al activarlo escucha en `127.0.0.1`, rechaza arrancar fuera de loopback
+  sin `http.auth_token` y exige token Bearer válido en todas las acciones `POST`.
 
 ---
 
@@ -1368,7 +1444,8 @@ teléfono se conecta al Wi-Fi.
 
 ```text
 netpresence [--config RUTA] [--log-level NIVEL] [--heartbeat-file RUTA]
-            [--check-config | --status | --events [--limit N] | --reset-baseline SLUG_O_MAC]
+            [--check-config | --status | --events [--limit N]
+             | --reset-baseline SLUG_O_MAC | --discover [--active]]
 ```
 
 | Opción | Por defecto | Descripción |
@@ -1377,16 +1454,19 @@ netpresence [--config RUTA] [--log-level NIVEL] [--heartbeat-file RUTA]
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` o `ERROR`. |
 | `--heartbeat-file` | desactivado | Archivo que el demonio actualiza cada 15 segundos mientras la captura funciona; lo usa el `HEALTHCHECK` de Docker. Se borra al detenerse. |
 | `--check-config` | | Valida la configuración, muestra un resumen sin secretos y termina. No captura tráfico. |
-| `--status` | | Consulta la base SQLite en solo lectura y muestra el estado de los dispositivos registrados. |
+| `--status` | | Consulta la base SQLite en solo lectura y muestra el estado, huellas pasivas e IPv6 de los dispositivos registrados. |
 | `--events` | | Muestra los últimos eventos de `events_log` (cambios de estado y alertas) en solo lectura. |
 | `--limit` | `20` | Número máximo de registros a mostrar con `--events`. |
 | `--reset-baseline` | | Reinicia las líneas base de puertos y DNS de un dispositivo IoT (por slug o MAC). |
+| `--discover` | | Lee los equipos desconocidos (`untrusted`) de SQLite en solo lectura e imprime un bloque YAML `devices:` con slugs y roles sugeridos. |
+| `--active` | | Combinado con `--discover`: ejecuta un barrido ARP y una consulta multicast mDNS antes de generar el YAML (requiere `CAP_NET_RAW`). |
 
 Códigos de salida: `0` en una parada normal o con una configuración válida; `1` ante un error de
 configuración o de arranque.
 
-El demonio se detiene de forma ordenada con `SIGTERM` o `SIGINT` (`Ctrl+C`): publica `offline`,
-envía las alertas pendientes y cierra la base de datos.
+El demonio se detiene de forma ordenada con `SIGTERM` o `SIGINT` (`Ctrl+C`), y recarga
+`config.yaml` en caliente al recibir `SIGHUP` (`systemctl reload netpresence` o
+`docker kill -s HUP`).
 
 **Chequeo de salud:**
 

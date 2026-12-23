@@ -1,24 +1,36 @@
 # NetPresence Sentinel
 
 Demonio *local-first* para Linux que detecta la presencia de personas en la red doméstica y vigila
-la seguridad de los dispositivos IoT, integrado con Home Assistant mediante MQTT Auto-Discovery.
+la seguridad de los dispositivos IoT, integrado con Home Assistant mediante MQTT Auto-Discovery
+bidireccional.
 
 English version: [README.md](README.md) | [docs/user-guide.md](docs/user-guide.md)
 
 ## Características
 
-- **Presencia sin falsos positivos.** Máquina de estados `HOME -> GRACE -> AWAY` con histéresis y
-  sondeo activo dirigido para despertar teléfonos en modo de ahorro de energía (*Doze*).
-- **Captura pasiva y descubrimiento.** Escucha ARP, DHCP y mDNS con un filtro BPF y realiza un
-  barrido ARP suave y limitado de la subred para descubrir equipos silenciosos.
-- **Vigilancia de seguridad.** Dispositivos desconocidos (con fabricante y detección de MAC
-  aleatoria), suplantación ARP del gateway y de cualquier equipo con IP fija, choques de IP, ARP
-  con MAC incoherente, ráfagas ARP, deriva de puertos e indisponibilidad de dispositivos IoT.
-- **Correlación DNS opcional** con AdGuard Home o Pi-hole para detectar dominios anómalos.
-- **Home Assistant.** Entidades creadas automáticamente, disponibilidad mediante LWT y un sensor
-  de problema de seguridad con los detalles de cada alerta.
-- **Alertas fuera de banda** por Telegram para eventos críticos y los tipos que elijas.
-- **Preparado para producción.** SQLite en modo WAL, reconexión con *backoff*, *healthcheck*,
+- **Presencia Dual-Stack sin falsos positivos.** Máquina de estados `HOME -> GRACE -> AWAY` con
+  histéresis y sondeo activo dirigido IPv4 (UDP/5353 + ARP) e IPv6 (`ICMPv6ND_NS`) para despertar
+  teléfonos en modo de ahorro de energía (*Doze*).
+- **Captura pasiva, descubrimiento y fingerprinting offline.** Escucha ARP, DHCPv4/v6, mDNS e
+  ICMPv6 NDP/RA con un filtro BPF estricto en kernel, infiere modelos/sistemas operativos/servicios
+  mDNS sin conexión e incluye el asistente `--discover [--active]` para generar YAML de `devices:`.
+- **Vigilancia de seguridad LAN e IoT.** Dispositivos desconocidos (fabricante OUI, MAC aleatoria y
+  huella pasiva), suplantación IPv4/IPv6 del gateway e IPs fijas, servidores DHCP intrusos
+  (`ROGUE_DHCP`), anuncios de router IPv6 no autorizados (`ROGUE_RA`), discrepancias L2 en ARP/NDP,
+  ráfagas ARP, caídas de equipos IoT y políticas IoT híbridas (línea base aprendida o listas
+  estrictas `expected_ports` / `allowed_domains` como `CRITICAL`).
+- **Correlación DNS opcional** con AdGuard Home o Pi-hole (v5 y v6) sobre IPv4 e IPv6 para
+  detectar dominios anómalos, violaciones de política y túneles o DGA en dispositivos IoT.
+- **Home Assistant bidireccional.** Entidades creadas automáticamente con atributos JSON sin ruido,
+  sensores `Online Devices` y `Unknown Devices`, disponibilidad LWT, sensor de problema de
+  seguridad y botones de acción en vivo (`Clear Security Alert`, `Run Subnet Sweep`, `Reload
+  Configuration` y `Reset Baseline` por dispositivo IoT).
+- **Alertas fuera de banda multi-canal.** Telegram y webhooks nativos (`ntfy`, Discord, Slack y
+  JSON genérico con firma HMAC), resumen anti-ráfaga en `NEW_DEVICE` y `quiet_hours` (que las
+  alertas `CRITICAL` siempre ignoran).
+- **Preparado para producción.** SQLite en modo WAL con migración automática de esquema, recarga en
+  caliente `SIGHUP`, servidor HTTP local opcional (`/healthz`, métricas Prometheus `/metrics`, API
+  REST y mini-panel web oscuro offline sin dependencias), *healthcheck* Docker, watchdog `sd_notify`,
   contenedor de solo lectura sin root y unidad systemd endurecida.
 
 ## Requisitos
@@ -69,6 +81,11 @@ las APIs HTTP se sustituyen por dobles de prueba.
 ## Seguridad
 
 - `config.yaml` contiene credenciales: está excluido de git y de la imagen Docker.
-- Los tokens y contraseñas nunca se escriben en los registros.
-- El demonio genera tráfico propio en la LAN: ARP y mDNS, sondeos TCP diarios a los puertos
-  configurados de los dispositivos IoT y, si se activan, consultas a la API DNS y a Telegram.
+- Los tokens de bot, URLs/tokens de webhooks, tokens Bearer HTTP y contraseñas nunca se escriben en
+  los registros ni en los errores de validación.
+- El servidor HTTP local opcional viene apagado por defecto (`http.enabled: false`), escucha por
+  defecto en `127.0.0.1`, rechaza exponerse fuera de loopback sin `http.auth_token` y exige token
+  Bearer en toda acción `POST`.
+- El demonio genera tráfico propio en la LAN: ARP, ICMPv6 NS y mDNS, sondeos TCP diarios a los
+  puertos configurados de los dispositivos IoT y, si se activan, consultas a la API DNS, a Telegram
+  o a los webhooks configurados.

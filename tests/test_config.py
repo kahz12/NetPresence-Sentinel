@@ -6,14 +6,19 @@ import pytest
 from pydantic import ValidationError
 
 from netpresence.config import (
+    DUAL_STACK_BPF_FILTER,
+    LEGACY_IPV4_BPF_FILTER,
     AppConfig,
     DeviceConfig,
+    HttpConfig,
     MqttConfig,
     NetworkConfig,
+    NotificationsConfig,
     PresenceConfig,
     SecurityConfig,
     StorageConfig,
     TelegramConfig,
+    WebhookConfig,
     load_config,
 )
 
@@ -580,3 +585,240 @@ def test_cli_status_classifies_gateway_and_never_seen_devices_and_handles_corrup
     with pytest.raises(SystemExit) as exc_info:
         cli(["--config", str(corrupt_cfg), "--status"])
     assert exc_info.value.code == 1
+
+
+def test_network_ipv6_effective_bpf_and_custom_filter_warning() -> None:
+    """Auto-upgrade default legacy BPF for IPv6 while respecting custom user BPF overrides."""
+    default_net = NetworkConfig()
+    assert default_net.ipv6_enabled is True
+    assert default_net.effective_bpf_filter == DUAL_STACK_BPF_FILTER
+    assert default_net.has_custom_ipv4_only_bpf is False
+
+    ipv4_only = NetworkConfig(ipv6_enabled=False)
+    assert ipv4_only.effective_bpf_filter == LEGACY_IPV4_BPF_FILTER
+    assert ipv4_only.has_custom_ipv4_only_bpf is False
+
+    custom_v4 = NetworkConfig(ipv6_enabled=True, bpf_filter="arp or port 67")
+    assert custom_v4.effective_bpf_filter == "arp or port 67"
+    assert custom_v4.has_custom_ipv4_only_bpf is True
+
+    custom_dual = NetworkConfig(ipv6_enabled=True, bpf_filter="arp or icmp6")
+    assert custom_dual.has_custom_ipv4_only_bpf is False
+
+
+def test_device_ipv6_strict_ports_and_allowed_domains_validation() -> None:
+    """Validate canonical `static_ipv6`, duplicate IPv6 rejection, `expected_ports`, and domains."""
+    cam = DeviceConfig(
+        mac="aa:bb:cc:dd:ee:20",
+        slug="cam_yard",
+        name="Yard Camera",
+        role="iot",
+        static_ipv6="2001:0DB8:0000:0000::0060",
+        expected_ports=(554, 80, 554),
+        allowed_domains=("NTP.ORG.", "*.Vendor-Cloud.Example"),
+    )
+    assert cam.static_ipv6 == "2001:db8::60"
+    assert cam.expected_ports == (80, 554)
+    assert cam.allowed_domains == ("ntp.org", "*.vendor-cloud.example")
+
+    # Empty tuples remain valid so users can express "zero open ports" or "no DNS allowed".
+    strict_empty = DeviceConfig(
+        mac="aa:bb:cc:dd:ee:21",
+        slug="plug_local",
+        name="Local Plug",
+        role="iot",
+        expected_ports=(),
+        allowed_domains=(),
+        static_ipv6="   ",
+    )
+    assert strict_empty.static_ipv6 is None
+    assert strict_empty.expected_ports == ()
+    assert strict_empty.allowed_domains == ()
+
+    # Duplicate `static_ipv6` is rejected even when formatted differently.
+    dup = DeviceConfig(
+        mac="aa:bb:cc:dd:ee:22",
+        slug="cam_other",
+        name="Other Cam",
+        role="iot",
+        static_ipv6="2001:db8::60",
+    )
+    with pytest.raises(ValidationError, match="static_ipv6 2001:db8::60 is duplicated"):
+        AppConfig(devices=[cam, dup])
+
+    with pytest.raises(ValidationError):
+        DeviceConfig(mac="aa:bb:cc:dd:ee:20", slug="bad", name="Bad", static_ipv6="not-ipv6")
+
+    with pytest.raises(ValidationError, match="expected_ports"):
+        DeviceConfig(mac="aa:bb:cc:dd:ee:20", slug="bad", name="Bad", expected_ports=(0, 80))
+
+    for bad_domain in ("", "*", "*.", "*foo.com", "foo.*.com", "bad/path.com"):
+        with pytest.raises(ValidationError):
+            DeviceConfig(
+                mac="aa:bb:cc:dd:ee:20",
+                slug="bad",
+                name="Bad",
+                allowed_domains=(bad_domain,),
+            )
+
+
+def test_security_authorized_dhcp_and_ra_validation() -> None:
+    """Validate MAC/IPv4/IPv6 normalization on `authorized_dhcp_servers` and RA router MACs."""
+    sec = SecurityConfig(
+        authorized_dhcp_servers=(
+            "AA-BB-CC-DD-EE-01",
+            "192.168.1.1",
+            "fe80::0001",
+            "aa:bb:cc:dd:ee:01",
+        ),
+        authorized_ra_routers=("AA-BB-CC-DD-EE-01", "aa:bb:cc:dd:ee:01"),
+    )
+    assert sec.authorized_dhcp_servers == ("aa:bb:cc:dd:ee:01", "192.168.1.1", "fe80::1")
+    assert sec.authorized_ra_routers == ("aa:bb:cc:dd:ee:01",)
+
+    with pytest.raises(ValidationError, match="authorized_dhcp_servers"):
+        SecurityConfig(authorized_dhcp_servers=("router.local",))
+
+    with pytest.raises(ValidationError):
+        SecurityConfig(authorized_ra_routers=("192.168.1.1",))
+
+
+def test_notifications_webhooks_and_http_fail_fast_validation() -> None:
+    """Validate quiet hours, IANA timezones, unique webhook names, and HTTP bearer token policy."""
+    notifs = NotificationsConfig(
+        quiet_hours="23:00-07:00",
+        timezone="UTC",
+        burst_digest_threshold=5,
+        burst_window_sec=15.0,
+        webhooks=(
+            WebhookConfig(
+                name="ops_ntfy",
+                provider="ntfy",
+                url="https://ntfy.sh/sentinel-secret-topic",
+                token="tk_secret",
+                notify_event_types=("NEW_DEVICE", "ROGUE_DHCP", "NEW_DEVICE"),
+            ),
+            WebhookConfig(
+                name="ops_discord",
+                provider="discord",
+                url="https://discord.com/api/webhooks/1/SECRET_DISCORD_TOKEN",
+            ),
+        ),
+    )
+    assert notifs.quiet_hours == "23:00-07:00"
+    assert notifs.webhooks[0].notify_event_types == ("NEW_DEVICE", "ROGUE_DHCP")
+
+    for bad_window in ("25:00-07:00", "23:00-23:00", "9:00-10:00", "always"):
+        with pytest.raises(ValidationError, match="quiet_hours"):
+            NotificationsConfig(quiet_hours=bad_window)
+
+    with pytest.raises(ValidationError, match="Unknown IANA timezone"):
+        NotificationsConfig(timezone="Mars/Olympus_Mons")
+
+    with pytest.raises(ValidationError, match="Duplicate webhook name"):
+        NotificationsConfig(
+            webhooks=(
+                WebhookConfig(name="dup", url="https://example.com/1"),
+                WebhookConfig(name="dup", url="https://example.com/2"),
+            )
+        )
+
+    with pytest.raises(ValidationError, match=r"webhook\.url") as exc_info:
+        WebhookConfig(name="bad", url="ftp://secret.example/token123")
+    assert "token123" not in str(exc_info.value)
+
+    # Loopback HTTP server does not require a token; non-loopback fails fast without one.
+    local_http = HttpConfig(enabled=True, host="127.0.0.1", port=8787)
+    assert local_http.is_loopback is True
+    assert HttpConfig(enabled=True, host="::1").is_loopback is True
+    assert HttpConfig(enabled=True, host="localhost").is_loopback is True
+    assert HttpConfig(enabled=False, host="0.0.0.0").is_loopback is False
+
+    with pytest.raises(ValidationError, match=r"http\.auth_token is required"):
+        HttpConfig(enabled=True, host="0.0.0.0")
+
+    lan_http = HttpConfig(enabled=True, host="0.0.0.0", auth_token="bearer-secret")
+    assert lan_http.is_loopback is False
+
+
+@pytest.mark.usefixtures("restore_http_loggers")
+def test_check_config_redacts_webhook_and_http_secrets_and_reports_new_sections(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `--check-config` summarizes IPv6, webhooks, and HTTP without leaking secrets."""
+    from netpresence.main import cli
+
+    cfg = tmp_path / "v2.yaml"
+    cfg.write_text(
+        "\n".join(
+            [
+                "network:",
+                "  ipv6_enabled: true",
+                "  bpf_filter: 'arp or port 67'",
+                "mqtt:",
+                "  commands_enabled: false",
+                "notifications:",
+                "  quiet_hours: '23:00-07:00'",
+                "  timezone: 'UTC'",
+                "  webhooks:",
+                "    - name: 'ops_ntfy'",
+                "      provider: 'ntfy'",
+                "      url: 'https://ntfy.sh/TOP_SECRET_WEBHOOK_PATH'",
+                "      token: 'TOP_SECRET_BEARER'",
+                "http:",
+                "  enabled: true",
+                "  host: '0.0.0.0'",
+                "  port: 8787",
+                "  auth_token: 'TOP_SECRET_HTTP_TOKEN'",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cli(["--config", str(cfg), "--check-config"])
+    out = capsys.readouterr().out
+    assert "IPv6 enabled (warning: custom bpf_filter omits icmp6)" in out
+    assert "commands=off" in out
+    assert "webhooks=ops_ntfy(ntfy)" in out
+    assert "quiet_hours=23:00-07:00" in out
+    assert "HTTP server: http://0.0.0.0:8787 (auth token set)" in out
+    assert "TOP_SECRET_WEBHOOK_PATH" not in out
+    assert "TOP_SECRET_BEARER" not in out
+    assert "TOP_SECRET_HTTP_TOKEN" not in out
+
+
+@pytest.mark.usefixtures("restore_http_loggers")
+def test_cli_status_displays_passive_fingerprint_and_ipv6(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Render passive model/OS hints and IPv6 addresses in `netpresence --status` output."""
+    import asyncio
+
+    from netpresence.main import cli
+    from netpresence.models import PresenceState
+    from netpresence.storage.repository import DeviceRepository
+
+    db_path = tmp_path / "fp_status.db"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"storage:\n  db_path: '{db_path.as_posix()}'\n", encoding="utf-8")
+
+    async def seed() -> None:
+        async with DeviceRepository(db_path) as repo:
+            await repo.upsert_device(
+                mac="02:aa:bb:cc:dd:99",
+                timestamp=1_700_000_000.0,
+                role="untrusted",
+                last_ip="192.168.1.99",
+                last_ipv6="2001:db8::99",
+                device_model="Apple iPhone (iPhone15,2)",
+                os_hint="iOS",
+                is_randomized=True,
+                state=PresenceState.HOME,
+            )
+
+    asyncio.run(seed())
+    cli(["--config", str(cfg_path), "--status"])
+    out = capsys.readouterr().out
+    assert "[Apple iPhone (iPhone15,2) / iOS]" in out
+    assert "v6=2001:db8::99" in out

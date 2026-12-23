@@ -528,3 +528,82 @@ async def test_unseen_configured_device_records_zero_timestamps_until_first_pack
         assert later is not None
         assert later.first_seen == 1250.0
         assert later.last_seen == 1400.0
+
+
+async def test_state_engine_dual_stack_ipv6_fingerprints_and_dhcp_server_reply(
+    tmp_path: Path,
+) -> None:
+    """Persist IPv6 + fingerprints, probe IPv6-only GRACE hosts, and ignore DHCP server replies."""
+    config = _build_test_config()
+    db_path = tmp_path / "dual_stack.db"
+
+    async with DeviceRepository(db_path) as repo:
+        engine = StateEngine(config, asyncio.Queue(), repository=repo)
+        await engine.initialize(now=1000.0)
+
+        # DHCP server reply never flips presence to HOME.
+        assert (
+            await engine.process_event(
+                NetworkEvent(
+                    timestamp=1005.0,
+                    mac="aa:bb:cc:dd:ee:10",
+                    ip="192.168.1.1",
+                    source="dhcp",
+                    is_dhcp_server_reply=True,
+                    offered_ip="192.168.1.50",
+                )
+            )
+            is None
+        )
+        assert engine.get_device_state("aa:bb:cc:dd:ee:10") == PresenceState.AWAY
+
+        # IPv6-only NDP + mDNS fingerprint brings the device HOME and persists v2 metadata.
+        transition = await engine.process_event(
+            NetworkEvent(
+                timestamp=1010.0,
+                mac="aa:bb:cc:dd:ee:10",
+                source="ndp",
+                ipv6="2001:db8::10",
+                ipv6_link_local="fe80::10",
+            )
+        )
+        assert transition is not None
+        assert transition.new_state == PresenceState.HOME
+
+        await engine.process_event(
+            NetworkEvent(
+                timestamp=1015.0,
+                mac="aa:bb:cc:dd:ee:10",
+                source="mdns",
+                device_model="Apple iPhone (iPhone15,2)",
+                os_hint="iOS",
+                mdns_services=("_airplay._tcp",),
+            )
+        )
+        await engine.process_event(
+            NetworkEvent(
+                timestamp=1016.0,
+                mac="aa:bb:cc:dd:ee:10",
+                source="mdns",
+                mdns_services=("_companion-link._tcp",),
+            )
+        )
+
+        # After inactivity, the IPv6-only device enters GRACE and is exported with `fe80::10`.
+        await engine.evaluate_timeouts(now=1080.0)
+        assert engine.get_device_state("aa:bb:cc:dd:ee:10") == PresenceState.GRACE
+        targets = engine.get_grace_targets()
+        assert len(targets) == 1
+        assert targets[0].ip is None
+        assert targets[0].ipv6_link_local == "fe80::10"
+
+        # Restart hydrates all five v2 columns cleanly from SQLite.
+        restarted = StateEngine(config, asyncio.Queue(), repository=repo)
+        await restarted.initialize(now=1085.0)
+        record = await repo.get_device("aa:bb:cc:dd:ee:10")
+        assert record is not None
+        assert record.last_ipv6 == "2001:db8::10"
+        assert record.ipv6_link_local == "fe80::10"
+        assert record.device_model == "Apple iPhone (iPhone15,2)"
+        assert record.os_hint == "iOS"
+        assert record.mdns_services == ("_airplay._tcp", "_companion-link._tcp")

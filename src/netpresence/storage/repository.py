@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Collection, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -11,6 +11,17 @@ from typing import Any, Self
 import aiosqlite
 
 from netpresence.models import DeviceRecord, DeviceRole, PresenceState, normalize_mac
+
+SCHEMA_VERSION = 2
+
+# Columns added in schema v2; migrated idempotently onto existing v1 databases on connect.
+_DEVICES_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("last_ipv6", "TEXT"),
+    ("ipv6_link_local", "TEXT"),
+    ("device_model", "TEXT"),
+    ("os_hint", "TEXT"),
+    ("mdns_services", "TEXT"),
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -24,7 +35,12 @@ CREATE TABLE IF NOT EXISTS devices (
     is_randomized INTEGER NOT NULL DEFAULT 0,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
-    state TEXT NOT NULL DEFAULT 'AWAY'      -- HOME | GRACE | AWAY
+    state TEXT NOT NULL DEFAULT 'AWAY',     -- HOME | GRACE | AWAY
+    last_ipv6 TEXT,
+    ipv6_link_local TEXT,
+    device_model TEXT,
+    os_hint TEXT,
+    mdns_services TEXT
 );
 
 CREATE TABLE IF NOT EXISTS events_log (
@@ -72,7 +88,33 @@ def _parse_role(raw: object) -> DeviceRole:
     return "untrusted"
 
 
+def _decode_services(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(str(item) for item in parsed if isinstance(item, str) and item)
+
+
+def _encode_services(services: Sequence[str] | None) -> str | None:
+    if not services:
+        return None
+    return json.dumps(sorted(dict.fromkeys(services)))
+
+
+def _optional_str(row: aiosqlite.Row, keys: frozenset[str], column: str) -> str | None:
+    if column not in keys:
+        return None
+    val = row[column]
+    return str(val) if val is not None else None
+
+
 def _row_to_device_record(row: aiosqlite.Row) -> DeviceRecord:
+    keys = frozenset(row.keys())
     return DeviceRecord(
         mac=str(row["mac"]),
         slug=str(row["slug"]) if row["slug"] is not None else None,
@@ -85,6 +127,11 @@ def _row_to_device_record(row: aiosqlite.Row) -> DeviceRecord:
         first_seen=float(row["first_seen"]),
         last_seen=float(row["last_seen"]),
         state=PresenceState(str(row["state"])),
+        last_ipv6=_optional_str(row, keys, "last_ipv6"),
+        ipv6_link_local=_optional_str(row, keys, "ipv6_link_local"),
+        device_model=_optional_str(row, keys, "device_model"),
+        os_hint=_optional_str(row, keys, "os_hint"),
+        mdns_services=_decode_services(row["mdns_services"]) if "mdns_services" in keys else (),
     )
 
 
@@ -140,8 +187,26 @@ class DeviceRepository:
             raise RuntimeError("DeviceRepository is not connected")
         return self._conn
 
+    async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
+        """Apply idempotent in-place schema migrations up to `SCHEMA_VERSION`."""
+        async with conn.execute("PRAGMA user_version;") as cursor:
+            row = await cursor.fetchone()
+        version = int(row[0]) if row is not None else 0
+        if version >= SCHEMA_VERSION:
+            return
+
+        async with conn.execute("PRAGMA table_info(devices);") as cursor:
+            existing_cols = {str(col["name"]) for col in await cursor.fetchall()}
+
+        for col_name, col_type in _DEVICES_V2_COLUMNS:
+            if col_name not in existing_cols:
+                await conn.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_type};")
+
+        await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        await conn.commit()
+
     async def connect(self) -> None:
-        """Open the SQLite connection, enable WAL mode, and ensure `SCHEMA_SQL` is applied."""
+        """Open the SQLite connection, enable WAL mode, and apply schema + migrations."""
         if self._conn is not None:
             return
 
@@ -168,7 +233,7 @@ class DeviceRepository:
         await conn.execute("PRAGMA foreign_keys=ON;")
         await conn.execute("PRAGMA busy_timeout=5000;")
         await conn.executescript(SCHEMA_SQL)
-        await conn.commit()
+        await self._migrate_schema(conn)
         self._conn = conn
 
     async def close(self) -> None:
@@ -189,6 +254,13 @@ class DeviceRepository:
             row = await cursor.fetchone()
         return str(row[0]).lower() if row is not None else ""
 
+    async def get_schema_version(self) -> int:
+        """Return SQLite's `PRAGMA user_version` for this database."""
+        conn = self._require_conn()
+        async with conn.execute("PRAGMA user_version;") as cursor:
+            row = await cursor.fetchone()
+        return int(row[0]) if row is not None else 0
+
     async def upsert_device(
         self,
         *,
@@ -202,17 +274,23 @@ class DeviceRepository:
         hostname: str | None = None,
         is_randomized: bool = False,
         state: PresenceState = PresenceState.AWAY,
+        last_ipv6: str | None = None,
+        ipv6_link_local: str | None = None,
+        device_model: str | None = None,
+        os_hint: str | None = None,
+        mdns_services: Sequence[str] | None = None,
     ) -> None:
         """Insert or update a device row while preserving previously learned metadata.
 
         If `slug` is currently attached to a different MAC (such as hardware replacement reusing an
         existing slug in `config.yaml`), clear it from the previous row first to satisfy the UNIQUE
-        constraint. On MAC conflict, `COALESCE` preserves known IPs and hostnames when metadata-free
-        frames (like ARP probes) arrive, `role` is never downgraded to `untrusted` by passive
-        events, and `MAX(last_seen)` guards against out-of-order timestamps.
+        constraint. On MAC conflict, `COALESCE` preserves known IPs, hostnames, and passive
+        fingerprints when metadata-free frames arrive, `role` is never downgraded to `untrusted` by
+        passive events, and `MAX(last_seen)` guards against out-of-order timestamps.
         """
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
+        encoded_services = _encode_services(mdns_services)
         if slug is not None:
             await conn.execute(
                 "UPDATE devices SET slug = NULL WHERE slug = ? AND mac <> ?",
@@ -222,9 +300,10 @@ class DeviceRepository:
             """
             INSERT INTO devices (
                 mac, slug, name, role, vendor, last_ip, hostname,
-                is_randomized, first_seen, last_seen, state
+                is_randomized, first_seen, last_seen, state,
+                last_ipv6, ipv6_link_local, device_model, os_hint, mdns_services
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mac) DO UPDATE SET
                 slug = COALESCE(excluded.slug, devices.slug),
                 name = COALESCE(excluded.name, devices.name),
@@ -244,7 +323,12 @@ class DeviceRepository:
                     ELSE devices.first_seen
                 END,
                 last_seen = MAX(devices.last_seen, excluded.last_seen),
-                state = excluded.state
+                state = excluded.state,
+                last_ipv6 = COALESCE(excluded.last_ipv6, devices.last_ipv6),
+                ipv6_link_local = COALESCE(excluded.ipv6_link_local, devices.ipv6_link_local),
+                device_model = COALESCE(excluded.device_model, devices.device_model),
+                os_hint = COALESCE(excluded.os_hint, devices.os_hint),
+                mdns_services = COALESCE(excluded.mdns_services, devices.mdns_services)
             """,
             (
                 normalized_mac,
@@ -258,6 +342,11 @@ class DeviceRepository:
                 timestamp,
                 timestamp,
                 state.value,
+                last_ipv6,
+                ipv6_link_local,
+                device_model,
+                os_hint,
+                encoded_services,
             ),
         )
         await self._maybe_commit(conn)
@@ -289,10 +378,16 @@ class DeviceRepository:
         last_seen: float | None = None,
         last_ip: str | None = None,
         hostname: str | None = None,
+        last_ipv6: str | None = None,
+        ipv6_link_local: str | None = None,
+        device_model: str | None = None,
+        os_hint: str | None = None,
+        mdns_services: Sequence[str] | None = None,
     ) -> None:
         """Update presence state and recent metadata for an existing device row."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
+        encoded_services = _encode_services(mdns_services)
         await conn.execute(
             """
             UPDATE devices
@@ -302,7 +397,12 @@ class DeviceRepository:
                     ELSE last_seen
                 END,
                 last_ip = COALESCE(?, last_ip),
-                hostname = COALESCE(?, hostname)
+                hostname = COALESCE(?, hostname),
+                last_ipv6 = COALESCE(?, last_ipv6),
+                ipv6_link_local = COALESCE(?, ipv6_link_local),
+                device_model = COALESCE(?, device_model),
+                os_hint = COALESCE(?, os_hint),
+                mdns_services = COALESCE(?, mdns_services)
             WHERE mac = ?
             """,
             (
@@ -311,6 +411,11 @@ class DeviceRepository:
                 last_seen,
                 last_ip,
                 hostname,
+                last_ipv6,
+                ipv6_link_local,
+                device_model,
+                os_hint,
+                encoded_services,
                 normalized_mac,
             ),
         )
@@ -320,13 +425,9 @@ class DeviceRepository:
         """Fetch the persisted record for `mac`, or `None` if absent."""
         conn = self._require_conn()
         normalized_mac = normalize_mac(mac)
+        # `SELECT *` remains compatible with unmigrated v1 databases opened via `read_only=True`.
         async with conn.execute(
-            """
-            SELECT mac, slug, name, role, vendor, last_ip, hostname,
-                   is_randomized, first_seen, last_seen, state
-            FROM devices
-            WHERE mac = ?
-            """,
+            "SELECT * FROM devices WHERE mac = ?",
             (normalized_mac,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -335,14 +436,7 @@ class DeviceRepository:
     async def list_devices(self) -> list[DeviceRecord]:
         """Return all persisted devices ordered ascending by MAC."""
         conn = self._require_conn()
-        async with conn.execute(
-            """
-            SELECT mac, slug, name, role, vendor, last_ip, hostname,
-                   is_randomized, first_seen, last_seen, state
-            FROM devices
-            ORDER BY mac ASC
-            """
-        ) as cursor:
+        async with conn.execute("SELECT * FROM devices ORDER BY mac ASC") as cursor:
             rows = await cursor.fetchall()
         return [_row_to_device_record(row) for row in rows]
 

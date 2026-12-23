@@ -5,6 +5,7 @@ import re
 import ssl
 from pathlib import Path
 from typing import Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -13,14 +14,26 @@ from netpresence.models import (
     ConfiguredDeviceRole,
     DnsProvider,
     SecurityEventType,
+    WebhookProvider,
     normalize_mac,
 )
 
 SLUG_REGEX = re.compile(r"^[a-z0-9_]+$")
+_QUIET_HOURS_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+# Legacy IPv4-only BPF filter retained as the default `bpf_filter` value so existing `config.yaml`
+# files upgrade transparently to dual-stack capture when `network.ipv6_enabled` is true.
+LEGACY_IPV4_BPF_FILTER = "arp or (udp and (port 67 or port 68 or port 5353))"
+# Dual-stack kernel BPF filter restricting ICMPv6 strictly to Neighbor Discovery and Router
+# Discovery types (133 RS, 134 RA, 135 NS, 136 NA) so regular IPv6 traffic stays in kernel space.
+DUAL_STACK_BPF_FILTER = (
+    "arp or (udp and (port 67 or port 68 or port 546 or port 547 or port 5353)) "
+    "or (icmp6 and (ip6[40] == 133 or ip6[40] == 134 or ip6[40] == 135 or ip6[40] == 136))"
+)
 # Upper bound for soft ARP sweeps, matching a /22 subnet. At the default 10 requests/s rate,
 # sweeping 1,024 hosts takes nearly two minutes; larger subnets would spend most of
 # `sweep_interval_sec` emitting near-continuous broadcast traffic across the LAN.
 MAX_SWEEP_HOSTS = 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # Shared Pydantic schema settings. `hide_input_in_errors` keeps `ValidationError` from echoing the
 # rejected value (`input_value=...`), preventing passwords or tokens from leaking into journald or
@@ -46,6 +59,40 @@ def _validate_mqtt_prefix(value: str, field_name: str) -> str:
     return cleaned
 
 
+def _validate_port_tuple(value: tuple[int, ...], field_name: str) -> tuple[int, ...]:
+    for port in value:
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Invalid port in {field_name}: {port}")
+    return tuple(dict.fromkeys(value))
+
+
+def _normalize_allowed_domain_pattern(raw: str) -> str:
+    cleaned = raw.strip().lower().rstrip(".")
+    if not cleaned:
+        raise ValueError("allowed_domains entries cannot be empty")
+    if any(char.isspace() or char in {"/", ":"} for char in cleaned):
+        raise ValueError(f"Invalid domain pattern in allowed_domains: {raw!r}")
+    if "*" in cleaned and (not cleaned.startswith("*.") or "*" in cleaned[2:] or len(cleaned) <= 2):
+        raise ValueError(f"Invalid wildcard in allowed_domains ({raw!r}): use '*.example.com' form")
+    return cleaned
+
+
+def _normalize_mac_or_ip(raw: str, field_name: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} entries cannot be empty")
+    try:
+        return normalize_mac(cleaned)
+    except ValueError:
+        pass
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        raise ValueError(
+            f"Invalid entry in {field_name} ({raw!r}): expected a MAC, IPv4, or IPv6 address"
+        ) from None
+
+
 class DeviceConfig(BaseModel):
     """Definition of a known device declared in `config.yaml`."""
 
@@ -57,6 +104,9 @@ class DeviceConfig(BaseModel):
     role: ConfiguredDeviceRole = "person"
     grace_period_sec: int | None = Field(default=None, gt=0)
     static_ip: str | None = None
+    static_ipv6: str | None = None
+    expected_ports: tuple[int, ...] | None = None
+    allowed_domains: tuple[str, ...] | None = None
 
     @field_validator("mac")
     @classmethod
@@ -69,6 +119,27 @@ class DeviceConfig(BaseModel):
         if value is None or not value.strip():
             return None
         return str(ipaddress.IPv4Address(value.strip()))
+
+    @field_validator("static_ipv6")
+    @classmethod
+    def _validate_static_ipv6(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return str(ipaddress.IPv6Address(value.strip()))
+
+    @field_validator("expected_ports")
+    @classmethod
+    def _validate_expected_ports(cls, value: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        if value is None:
+            return None
+        return tuple(sorted(_validate_port_tuple(value, "expected_ports")))
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _validate_allowed_domains(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        return tuple(dict.fromkeys(_normalize_allowed_domain_pattern(item) for item in value))
 
     @field_validator("slug")
     @classmethod
@@ -95,10 +166,20 @@ class NetworkConfig(BaseModel):
     subnet: str = "192.168.1.0/24"
     gateway_ip: str = "192.168.1.1"
     gateway_mac: str | None = None
-    bpf_filter: str = Field(
-        default="arp or (udp and (port 67 or port 68 or port 5353))",
-        min_length=1,
-    )
+    ipv6_enabled: bool = True
+    bpf_filter: str = Field(default=LEGACY_IPV4_BPF_FILTER, min_length=1)
+
+    @property
+    def effective_bpf_filter(self) -> str:
+        """Return the kernel BPF filter applied by `PacketSniffer`, expanding defaults for IPv6."""
+        if self.ipv6_enabled and self.bpf_filter == LEGACY_IPV4_BPF_FILTER:
+            return DUAL_STACK_BPF_FILTER
+        return self.bpf_filter
+
+    @property
+    def has_custom_ipv4_only_bpf(self) -> bool:
+        """Return whether IPv6 is enabled alongside a custom BPF filter that omits `icmp6`."""
+        return self.ipv6_enabled and "icmp6" not in self.effective_bpf_filter.lower()
 
     @field_validator("interface")
     @classmethod
@@ -194,6 +275,7 @@ class MqttConfig(BaseModel):
     keepalive_sec: int = Field(default=60, ge=5, le=3600)
     reconnect_initial_sec: float = Field(default=1.0, gt=0)
     reconnect_max_sec: float = Field(default=60.0, gt=0)
+    commands_enabled: bool = True
 
     @field_validator("host")
     @classmethod
@@ -297,6 +379,130 @@ class TelegramConfig(BaseModel):
         return self
 
 
+class WebhookConfig(BaseModel):
+    """Outbound HTTP webhook target for security alert delivery."""
+
+    model_config = _MODEL_CONFIG
+
+    name: str = Field(min_length=1)
+    provider: WebhookProvider = "generic"
+    url: str = Field(min_length=1)
+    token: str = ""
+    notify_event_types: tuple[SecurityEventType, ...] = ()
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _validate_non_empty_str(value, "name")
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError("webhook.url must start with 'http://' or 'https://'")
+        return cleaned
+
+    @field_validator("notify_event_types")
+    @classmethod
+    def _dedupe_event_types(
+        cls,
+        value: tuple[SecurityEventType, ...],
+    ) -> tuple[SecurityEventType, ...]:
+        return tuple(dict.fromkeys(value))
+
+
+class NotificationsConfig(BaseModel):
+    """Notification routing, outbound webhooks, burst digest, and quiet-hours policies."""
+
+    model_config = _MODEL_CONFIG
+
+    quiet_hours: str | None = None
+    timezone: str | None = None
+    burst_digest_threshold: int = Field(default=3, ge=0, le=1000)
+    burst_window_sec: float = Field(default=10.0, gt=0.0, le=300.0)
+    webhooks: tuple[WebhookConfig, ...] = ()
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _validate_quiet_hours(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        match = _QUIET_HOURS_RE.fullmatch(cleaned)
+        if match is None:
+            raise ValueError("notifications.quiet_hours must use 'HH:MM-HH:MM' 24-hour format")
+        start = (int(match.group(1)), int(match.group(2)))
+        end = (int(match.group(3)), int(match.group(4)))
+        if start == end:
+            raise ValueError("notifications.quiet_hours start and end times must differ")
+        return cleaned
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            ZoneInfo(cleaned)
+        except ZoneInfoNotFoundError:
+            raise ValueError(
+                f"Unknown IANA timezone in notifications.timezone: {cleaned}"
+            ) from None
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_unique_webhook_names(self) -> Self:
+        seen: set[str] = set()
+        for hook in self.webhooks:
+            if hook.name in seen:
+                raise ValueError(f"Duplicate webhook name in notifications.webhooks: {hook.name}")
+            seen.add(hook.name)
+        return self
+
+
+class HttpConfig(BaseModel):
+    """Optional local HTTP observability server, Prometheus metrics, and offline dashboard."""
+
+    model_config = _MODEL_CONFIG
+
+    enabled: bool = False
+    host: str = Field(default="127.0.0.1", min_length=1)
+    port: int = Field(default=8787, ge=1, le=65535)
+    auth_token: str = ""
+
+    @property
+    def is_loopback(self) -> bool:
+        """Return whether `host` binds strictly to a loopback address."""
+        lowered = self.host.lower()
+        if lowered in _LOOPBACK_HOSTS:
+            return True
+        try:
+            return ipaddress.ip_address(lowered).is_loopback
+        except ValueError:
+            return False
+
+    @field_validator("host")
+    @classmethod
+    def _validate_host(cls, value: str) -> str:
+        return _validate_non_empty_str(value, "host")
+
+    @model_validator(mode="after")
+    def _require_token_outside_loopback(self) -> Self:
+        # Refuse unauthenticated LAN exposure: binding outside loopback requires a bearer token so
+        # operational inventory and mutation endpoints are never left open on the network.
+        if self.enabled and not self.is_loopback and not self.auth_token.strip():
+            raise ValueError(
+                "http.auth_token is required when http.enabled=true and http.host is not loopback"
+            )
+        return self
+
+
 class SecurityConfig(BaseModel):
     """Defensive LAN monitoring rules and IoT TCP port-drift audit parameters."""
 
@@ -309,19 +515,27 @@ class SecurityConfig(BaseModel):
     alert_hold_sec: int = Field(default=300, ge=5, le=86_400)
     monitored_iot_ports: tuple[int, ...] = (22, 23, 80, 443, 554, 6668, 8080)
     arp_proxy_macs: tuple[str, ...] = ()
+    authorized_dhcp_servers: tuple[str, ...] = ()
+    authorized_ra_routers: tuple[str, ...] = ()
 
-    @field_validator("arp_proxy_macs")
+    @field_validator("arp_proxy_macs", "authorized_ra_routers")
     @classmethod
-    def _normalize_arp_proxy_macs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+    def _normalize_mac_tuple(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(normalize_mac(mac) for mac in value))
+
+    @field_validator("authorized_dhcp_servers")
+    @classmethod
+    def _normalize_dhcp_servers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                _normalize_mac_or_ip(item, "security.authorized_dhcp_servers") for item in value
+            )
+        )
 
     @field_validator("monitored_iot_ports")
     @classmethod
     def _validate_ports(cls, value: tuple[int, ...]) -> tuple[int, ...]:
-        for port in value:
-            if not (1 <= port <= 65535):
-                raise ValueError(f"Invalid port in monitored_iot_ports: {port}")
-        return value
+        return _validate_port_tuple(value, "monitored_iot_ports")
 
 
 class DnsConfig(BaseModel):
@@ -388,6 +602,8 @@ class AppConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     mqtt: MqttConfig = Field(default_factory=MqttConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    http: HttpConfig = Field(default_factory=HttpConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     dns: DnsConfig = Field(default_factory=DnsConfig)
     devices: list[DeviceConfig] = Field(default_factory=list)
@@ -411,30 +627,37 @@ class AppConfig(BaseModel):
         # Require every static IP to lie inside `network.subnet` and belong to a single owner,
         # remaining consistent with `network.gateway_mac` when it matches the gateway address.
         subnet = ipaddress.IPv4Network(self.network.subnet)
-        owners: dict[str, str] = {}
+        owners_v4: dict[str, str] = {}
+        owners_v6: dict[str, str] = {}
         for device in self.devices:
-            if device.static_ip is None:
-                continue
-            if ipaddress.IPv4Address(device.static_ip) not in subnet:
-                raise ValueError(
-                    f"static_ip {device.static_ip} for '{device.slug}' is not within "
-                    f"network.subnet {self.network.subnet}"
-                )
-            if device.static_ip in owners:
-                raise ValueError(
-                    f"static_ip {device.static_ip} is duplicated in "
-                    f"'{owners[device.static_ip]}' and '{device.slug}'"
-                )
-            if (
-                device.static_ip == self.network.gateway_ip
-                and self.network.gateway_mac is not None
-                and device.mac != self.network.gateway_mac
-            ):
-                raise ValueError(
-                    f"static_ip {device.static_ip} for '{device.slug}' matches "
-                    "network.gateway_ip, but its MAC does not match network.gateway_mac"
-                )
-            owners[device.static_ip] = device.slug
+            if device.static_ip is not None:
+                if ipaddress.IPv4Address(device.static_ip) not in subnet:
+                    raise ValueError(
+                        f"static_ip {device.static_ip} for '{device.slug}' is not within "
+                        f"network.subnet {self.network.subnet}"
+                    )
+                if device.static_ip in owners_v4:
+                    raise ValueError(
+                        f"static_ip {device.static_ip} is duplicated in "
+                        f"'{owners_v4[device.static_ip]}' and '{device.slug}'"
+                    )
+                if (
+                    device.static_ip == self.network.gateway_ip
+                    and self.network.gateway_mac is not None
+                    and device.mac != self.network.gateway_mac
+                ):
+                    raise ValueError(
+                        f"static_ip {device.static_ip} for '{device.slug}' matches "
+                        "network.gateway_ip, but its MAC does not match network.gateway_mac"
+                    )
+                owners_v4[device.static_ip] = device.slug
+            if device.static_ipv6 is not None:
+                if device.static_ipv6 in owners_v6:
+                    raise ValueError(
+                        f"static_ipv6 {device.static_ipv6} is duplicated in "
+                        f"'{owners_v6[device.static_ipv6]}' and '{device.slug}'"
+                    )
+                owners_v6[device.static_ipv6] = device.slug
         return self
 
     @model_validator(mode="after")

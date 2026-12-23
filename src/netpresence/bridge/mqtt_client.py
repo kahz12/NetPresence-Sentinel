@@ -1,11 +1,11 @@
-"""Asynchronous MQTT client with exponential backoff, LWT, and Home Assistant Auto-Discovery."""
+"""Asynchronous MQTT client with exponential backoff, LWT, and bidirectional HA Discovery."""
 
 import asyncio
 import contextlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self
@@ -21,18 +21,28 @@ logger = logging.getLogger(__name__)
 STATUS_SUBTOPIC = "status"
 PRESENCE_SUBTOPIC_TEMPLATE = "presence/{slug}"
 IOT_STATE_SUBTOPIC_TEMPLATE = "iot/{slug}/state"
+DEVICE_ATTRS_SUBTOPIC_TEMPLATE = "device/{slug}/attrs"
 SECURITY_ALERT_STATE_SUBTOPIC = "security/alert/state"
 SECURITY_ALERT_ATTRS_SUBTOPIC = "security/alert/attrs"
 METRICS_SUMMARY_SUBTOPIC = "metrics/summary"
+UNKNOWN_DEVICES_SUBTOPIC = "metrics/unknown"
+CMD_CLEAR_ALERT_SUBTOPIC = "cmd/clear_alert"
+CMD_SWEEP_SUBTOPIC = "cmd/sweep"
+CMD_RELOAD_SUBTOPIC = "cmd/reload"
+CMD_IOT_RESET_BASELINE_TEMPLATE = "cmd/iot/{slug}/reset_baseline"
+
 # Outbound queue cap. Large enough for full discovery plus normal event bursts; during prolonged
 # broker outages the oldest messages are evicted instead of growing RAM unboundedly, and the
 # latest authoritative state is republished as soon as the queue drains.
 DEFAULT_MAX_OUTBOUND = 1000
 # Home Assistant entity domains declared by this daemon. On connect, retained discovery configs
 # under these domains are inspected to retire entities that no longer match `config.yaml`.
-DISCOVERY_COMPONENTS = ("device_tracker", "binary_sensor", "sensor")
+DISCOVERY_COMPONENTS = ("device_tracker", "binary_sensor", "sensor", "button")
 
 OrphanKind = Literal["discovery", "state"]
+CommandAction = Literal["clear_alert", "sweep", "reload", "reset_baseline"]
+CommandHandler = Callable[[CommandAction, str | None], Awaitable[None]]
+
 _ORPHAN_LOG_MESSAGES: dict[OrphanKind, str] = {
     "discovery": "Orphan entity removed from Home Assistant (%s)",
     "state": "Orphan retained state cleared from broker (%s)",
@@ -126,6 +136,35 @@ def build_availability_info(config: MqttConfig) -> dict[str, str]:
     }
 
 
+def _build_button_envelope(
+    *,
+    disc: str,
+    prefix: str,
+    object_suffix: str,
+    unique_suffix: str,
+    name: str,
+    command_topic: str,
+    entity_category: str,
+    icon: str,
+    availability: list[dict[str, str]],
+    device_info: dict[str, Any],
+) -> MqttEnvelope:
+    payload: dict[str, Any] = {
+        "name": name,
+        "unique_id": f"{prefix}_{unique_suffix}",
+        "command_topic": command_topic,
+        "payload_press": "PRESS",
+        "entity_category": entity_category,
+        "icon": icon,
+        "availability": availability,
+        "device": device_info,
+    }
+    return MqttEnvelope(
+        topic=f"{disc}/button/{prefix}_{object_suffix}/config",
+        payload=json.dumps(payload),
+    )
+
+
 def build_discovery_envelopes(
     config: MqttConfig,
     devices: Sequence[DeviceConfig],
@@ -139,6 +178,7 @@ def build_discovery_envelopes(
     envelopes: list[MqttEnvelope] = []
 
     for device in devices:
+        attrs_topic = f"{base}/{DEVICE_ATTRS_SUBTOPIC_TEMPLATE.format(slug=device.slug)}"
         # Map device roles onto two Home Assistant platforms sharing the same virtual device and
         # LWT topic: `person` maps to `device_tracker` (`home`/`not_home`) for person binding,
         # while `iot` and `infra` map to connectivity `binary_sensor` (`online`/`offline`).
@@ -151,6 +191,7 @@ def build_discovery_envelopes(
                 "payload_home": "home",
                 "payload_not_home": "not_home",
                 "source_type": "router",
+                "json_attributes_topic": attrs_topic,
                 "availability": availability,
                 "device": device_info,
             }
@@ -164,12 +205,31 @@ def build_discovery_envelopes(
                 "state_topic": state_topic,
                 "payload_on": "online",
                 "payload_off": "offline",
+                "json_attributes_topic": attrs_topic,
                 "availability": availability,
                 "device": device_info,
             }
             topic = f"{disc}/binary_sensor/{prefix}_{device.slug}/config"
 
         envelopes.append(MqttEnvelope(topic=topic, payload=json.dumps(payload)))
+
+        if config.commands_enabled and device.role == "iot":
+            envelopes.append(
+                _build_button_envelope(
+                    disc=disc,
+                    prefix=prefix,
+                    object_suffix=f"reset_{device.slug}",
+                    unique_suffix=f"btn_reset_{device.slug}",
+                    name=f"Reset {device.name} Baseline",
+                    command_topic=(
+                        f"{base}/{CMD_IOT_RESET_BASELINE_TEMPLATE.format(slug=device.slug)}"
+                    ),
+                    entity_category="config",
+                    icon="mdi:restart",
+                    availability=availability,
+                    device_info=device_info,
+                )
+            )
 
     security_payload: dict[str, Any] = {
         "name": "Security Alert",
@@ -207,6 +267,67 @@ def build_discovery_envelopes(
             payload=json.dumps(metrics_payload),
         )
     )
+
+    unknown_topic = f"{base}/{UNKNOWN_DEVICES_SUBTOPIC}"
+    unknown_payload: dict[str, Any] = {
+        "name": "Unknown Devices",
+        "unique_id": f"{prefix}_unknown_devices",
+        "state_class": "measurement",
+        "state_topic": unknown_topic,
+        "value_template": "{{ value_json.count }}",
+        "json_attributes_topic": unknown_topic,
+        "icon": "mdi:account-question",
+        "availability": availability,
+        "device": device_info,
+    }
+    envelopes.append(
+        MqttEnvelope(
+            topic=f"{disc}/sensor/{prefix}_unknown_devices/config",
+            payload=json.dumps(unknown_payload),
+        )
+    )
+
+    if config.commands_enabled:
+        envelopes.extend(
+            [
+                _build_button_envelope(
+                    disc=disc,
+                    prefix=prefix,
+                    object_suffix="clear_alert",
+                    unique_suffix="btn_clear_alert",
+                    name="Clear Security Alert",
+                    command_topic=f"{base}/{CMD_CLEAR_ALERT_SUBTOPIC}",
+                    entity_category="config",
+                    icon="mdi:shield-check",
+                    availability=availability,
+                    device_info=device_info,
+                ),
+                _build_button_envelope(
+                    disc=disc,
+                    prefix=prefix,
+                    object_suffix="sweep",
+                    unique_suffix="btn_sweep",
+                    name="Run Subnet Sweep",
+                    command_topic=f"{base}/{CMD_SWEEP_SUBTOPIC}",
+                    entity_category="diagnostic",
+                    icon="mdi:radar",
+                    availability=availability,
+                    device_info=device_info,
+                ),
+                _build_button_envelope(
+                    disc=disc,
+                    prefix=prefix,
+                    object_suffix="reload",
+                    unique_suffix="btn_reload",
+                    name="Reload Configuration",
+                    command_topic=f"{base}/{CMD_RELOAD_SUBTOPIC}",
+                    entity_category="config",
+                    icon="mdi:reload",
+                    availability=availability,
+                    device_info=device_info,
+                ),
+            ]
+        )
 
     return envelopes
 
@@ -288,7 +409,7 @@ def _default_client_factory(config: MqttConfig, will: aiomqtt.Will) -> MqttClien
 
 
 class MqttBridge:
-    """Manages availability, entity discovery, presence states, and alerts over MQTT.
+    """Manages availability, entity discovery, attributes, commands, presence, and alerts.
 
     The outbound queue is bounded to `max_outbound` messages. When full (slow or unreachable
     broker), the oldest message is dropped without blocking publishers; once the queue drains, the
@@ -302,13 +423,18 @@ class MqttBridge:
         devices: Sequence[DeviceConfig] = (),
         client_factory: ClientFactory | None = None,
         *,
+        command_handler: CommandHandler | None = None,
         max_outbound: int = DEFAULT_MAX_OUTBOUND,
     ) -> None:
         self._config = config
         self._devices = list(devices)
         self._client_factory: ClientFactory = client_factory or _default_client_factory
+        self._command_handler = command_handler
         self._outbound_queue: asyncio.Queue[MqttEnvelope] = asyncio.Queue(maxsize=max_outbound)
         self._dropped_since_resync = 0
+        self._total_dropped = 0
+        self._connected = False
+        self._command_tasks: set[asyncio.Task[None]] = set()
         self._latest_state_by_topic: dict[str, MqttEnvelope] = {
             self.security_alert_attrs_topic: MqttEnvelope(
                 topic=self.security_alert_attrs_topic,
@@ -322,7 +448,20 @@ class MqttBridge:
                 topic=self.metrics_summary_topic,
                 payload=json.dumps(MetricsSummary().to_dict()),
             ),
+            self.unknown_devices_topic: MqttEnvelope(
+                topic=self.unknown_devices_topic,
+                payload=json.dumps({"count": 0, "devices": []}),
+            ),
         }
+
+    def set_command_handler(self, handler: CommandHandler | None) -> None:
+        """Attach the async callback invoked for live Home Assistant button commands."""
+        self._command_handler = handler
+
+    @property
+    def is_connected(self) -> bool:
+        """Return whether the bridge currently holds an active MQTT session."""
+        return self._connected
 
     @property
     def status_topic(self) -> str:
@@ -333,6 +472,11 @@ class MqttBridge:
     def ha_status_topic(self) -> str:
         """Home Assistant birth-message topic (`<discovery_prefix>/status`)."""
         return f"{self._config.discovery_prefix}/status"
+
+    @property
+    def command_filter(self) -> str:
+        """MQTT topic filter receiving live Home Assistant button commands."""
+        return f"{self._config.base_topic}/cmd/#"
 
     @property
     def security_alert_state_topic(self) -> str:
@@ -359,6 +503,11 @@ class MqttBridge:
         """Number of messages dropped due to queue overflow since the last full resync."""
         return self._dropped_since_resync
 
+    @property
+    def total_dropped(self) -> int:
+        """Cumulative count of outbound MQTT messages evicted on queue overflow."""
+        return self._total_dropped
+
     def _enqueue(self, envelope: MqttEnvelope) -> None:
         """Enqueue without blocking, dropping the oldest message when the queue is full."""
         try:
@@ -375,11 +524,21 @@ class MqttBridge:
                 self._outbound_queue.maxsize,
             )
         self._dropped_since_resync += 1
+        self._total_dropped += 1
 
     @property
     def metrics_summary_topic(self) -> str:
         """JSON topic publishing online-device metrics."""
         return f"{self._config.base_topic}/{METRICS_SUMMARY_SUBTOPIC}"
+
+    @property
+    def unknown_devices_topic(self) -> str:
+        """JSON topic publishing count and recent details of online untrusted hosts."""
+        return f"{self._config.base_topic}/{UNKNOWN_DEVICES_SUBTOPIC}"
+
+    def device_attrs_topic(self, slug: str) -> str:
+        """JSON attributes topic for a configured Home Assistant device entity."""
+        return f"{self._config.base_topic}/{DEVICE_ATTRS_SUBTOPIC_TEMPLATE.format(slug=slug)}"
 
     @property
     def discovery_filters(self) -> tuple[str, ...]:
@@ -389,11 +548,12 @@ class MqttBridge:
 
     @property
     def device_state_filters(self) -> tuple[str, ...]:
-        """MQTT topic filters covering retained device states (`presence/+` and `iot/+/state`)."""
+        """MQTT topic filters covering retained device states and attribute topics."""
         base = self._config.base_topic
         return (
             f"{base}/{PRESENCE_SUBTOPIC_TEMPLATE.format(slug='+')}",
             f"{base}/{IOT_STATE_SUBTOPIC_TEMPLATE.format(slug='+')}",
+            f"{base}/{DEVICE_ATTRS_SUBTOPIC_TEMPLATE.format(slug='+')}",
         )
 
     def _expected_retained_topics(self) -> set[str]:
@@ -406,15 +566,15 @@ class MqttBridge:
                 topics.add(f"{base}/{PRESENCE_SUBTOPIC_TEMPLATE.format(slug=device.slug)}")
             else:
                 topics.add(f"{base}/{IOT_STATE_SUBTOPIC_TEMPLATE.format(slug=device.slug)}")
+            topics.add(self.device_attrs_topic(device.slug))
         return topics
 
     def _orphan_kind(self, message: MqttMessageProtocol) -> OrphanKind | None:
         """Classify a retained message owned by this daemon that no longer matches `config.yaml`.
 
-        Returns `"discovery"` for a stale entity config, `"state"` for a stale per-device state, or
-        `None` otherwise. Only messages delivered with the retain flag set are considered: brokers
-        set `retain=True` for stored messages replayed right after subscribing and clear it on live
-        echoes, preventing the daemon's own live publishes from being mistaken for orphans. Under
+        Returns `"discovery"` for a stale entity config, `"state"` for a stale per-device state or
+        attribute topic, or `None` otherwise. Only messages delivered with `retain=True` are
+        considered so the daemon's own live publishes are never mistaken for orphans. Under
         discovery topics, only payloads declaring this instance's virtual device identifier are
         touched so entities from other MQTT integrations remain undisturbed.
         """
@@ -431,12 +591,101 @@ class MqttBridge:
             return "state"
         return None
 
+    def _parse_command(self, topic: str) -> tuple[CommandAction, str | None] | None:
+        """Resolve an incoming `<base_topic>/cmd/...` topic into `(action, optional_slug)`."""
+        prefix = f"{self._config.base_topic}/"
+        if not topic.startswith(prefix):
+            return None
+        subtopic = topic[len(prefix) :]
+        if subtopic == CMD_CLEAR_ALERT_SUBTOPIC:
+            return ("clear_alert", None)
+        if subtopic == CMD_SWEEP_SUBTOPIC:
+            return ("sweep", None)
+        if subtopic == CMD_RELOAD_SUBTOPIC:
+            return ("reload", None)
+        parts = subtopic.split("/")
+        if (
+            len(parts) == 4
+            and parts[0] == "cmd"
+            and parts[1] == "iot"
+            and parts[3] == "reset_baseline"
+        ):
+            slug = parts[2]
+            if any(dev.slug == slug and dev.role == "iot" for dev in self._devices):
+                return ("reset_baseline", slug)
+        return None
+
+    async def _invoke_command(self, action: CommandAction, target_slug: str | None) -> None:
+        if self._command_handler is None:
+            return
+        try:
+            await self._command_handler(action, target_slug)
+        except Exception:
+            logger.exception(
+                "MQTT command '%s' (target=%s) failed",
+                action,
+                target_slug,
+            )
+
+    def _schedule_command(self, action: CommandAction, target_slug: str | None) -> None:
+        task = asyncio.create_task(self._invoke_command(action, target_slug))
+        self._command_tasks.add(task)
+        task.add_done_callback(self._command_tasks.discard)
+
+    def _handle_command_message(self, message: MqttMessageProtocol) -> None:
+        topic = str(message.topic)
+        if not self._config.commands_enabled:
+            return
+        if bool(message.retain):
+            # Retained `PRESS` payloads would replay every time Sentinel reconnects, causing
+            # repeated sweeps or config reloads in a loop.
+            logger.warning("Ignoring retained MQTT command on %s", topic)
+            return
+        if _decode_payload(message.payload).upper() != "PRESS":
+            return
+        parsed = self._parse_command(topic)
+        if parsed is None:
+            logger.debug("Ignoring unrecognized MQTT command topic: %s", topic)
+            return
+        action, target_slug = parsed
+        logger.info("Received Home Assistant command '%s' (target=%s)", action, target_slug)
+        self._schedule_command(action, target_slug)
+
+    async def update_configuration(
+        self,
+        new_config: MqttConfig,
+        new_devices: Sequence[DeviceConfig],
+    ) -> None:
+        """Hot-update devices and discovery entities without disconnecting from the broker."""
+        old_topics = self._expected_retained_topics()
+        self._config = new_config
+        self._devices = list(new_devices)
+        new_topics = self._expected_retained_topics()
+
+        for stale_topic in sorted(old_topics - new_topics):
+            self._latest_state_by_topic.pop(stale_topic, None)
+            self._enqueue(MqttEnvelope(topic=stale_topic, payload="", qos=1, retain=True))
+
+        for envelope in build_discovery_envelopes(self._config, self._devices):
+            self._enqueue(envelope)
+
     async def publish_presence(self, transition: StateTransition) -> None:
         """Enqueue a presence state change (`home`/`not_home` or `online`/`offline`)."""
         envelope = build_presence_envelope(self._config, transition)
         if envelope is None:
             return
         self._latest_state_by_topic[envelope.topic] = envelope
+        self._enqueue(envelope)
+
+    async def publish_device_attrs(self, slug: str, attrs: dict[str, Any]) -> None:
+        """Publish JSON attributes for `slug` only when the serialized payload actually changes."""
+        topic = self.device_attrs_topic(slug)
+        payload = json.dumps(attrs, sort_keys=True)
+        previous = self._latest_state_by_topic.get(topic)
+        if previous is not None and previous.payload == payload:
+            return
+        envelope = MqttEnvelope(topic=topic, payload=payload)
+        self._latest_state_by_topic[topic] = envelope
         self._enqueue(envelope)
 
     async def publish_alert(self, alert: SecurityAlert) -> None:
@@ -483,6 +732,20 @@ class MqttBridge:
         self._latest_state_by_topic[envelope.topic] = envelope
         self._enqueue(envelope)
 
+    async def publish_unknown_devices(
+        self,
+        count: int,
+        devices: Sequence[dict[str, Any]],
+    ) -> None:
+        """Publish the online untrusted device count and up to 10 recent entries if changed."""
+        payload = json.dumps({"count": count, "devices": list(devices)[:10]}, sort_keys=True)
+        previous = self._latest_state_by_topic.get(self.unknown_devices_topic)
+        if previous is not None and previous.payload == payload:
+            return
+        envelope = MqttEnvelope(topic=self.unknown_devices_topic, payload=payload)
+        self._latest_state_by_topic[envelope.topic] = envelope
+        self._enqueue(envelope)
+
     async def connect_and_run(self, stop_event: asyncio.Event) -> None:
         """Maintain the MQTT connection with LWT and exponential backoff until `stop_event`."""
         will = aiomqtt.Will(topic=self.status_topic, payload="offline", qos=1, retain=True)
@@ -500,6 +763,7 @@ class MqttBridge:
             try:
                 client = self._client_factory(self._config, will)
                 async with client:
+                    self._connected = True
                     logger.info(
                         "Connected to MQTT broker %s:%d%s",
                         self._config.host,
@@ -508,6 +772,8 @@ class MqttBridge:
                     )
                     attempt = 0
                     await client.subscribe(self.ha_status_topic, qos=1)
+                    if self._config.commands_enabled:
+                        await client.subscribe(self.command_filter, qos=1)
                     # Subscribing triggers broker replay of retained messages matching these
                     # filters, letting `_listener_loop` identify and clear discovery configs and
                     # device states left behind after retiring devices or changing slugs/roles.
@@ -530,6 +796,7 @@ class MqttBridge:
                     await asyncio.gather(*pending, return_exceptions=True)
 
                     if stop_event.is_set():
+                        await self._cancel_command_tasks()
                         await self._flush_pending_on_shutdown(client)
                         with contextlib.suppress(aiomqtt.MqttError, OSError):
                             await client.publish(
@@ -538,6 +805,7 @@ class MqttBridge:
                                 qos=1,
                                 retain=True,
                             )
+                        self._connected = False
                         logger.info("Clean MQTT disconnect completed (status=offline)")
                         return
 
@@ -547,6 +815,7 @@ class MqttBridge:
                             raise exc
                     raise aiomqtt.MqttError("MQTT connection closed unexpectedly")
             except (aiomqtt.MqttError, OSError) as exc:
+                self._connected = False
                 delay = min(
                     self._config.reconnect_initial_sec * (2**attempt),
                     self._config.reconnect_max_sec,
@@ -564,6 +833,16 @@ class MqttBridge:
                 except TimeoutError:
                     continue
                 return
+            finally:
+                self._connected = False
+
+    async def _cancel_command_tasks(self) -> None:
+        if not self._command_tasks:
+            return
+        tasks = list(self._command_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _drain_outbound_queue(self) -> None:
         """Discard stale queued envelopes on connect before republishing the full snapshot."""
@@ -606,6 +885,7 @@ class MqttBridge:
                 logger.info("MQTT state resynchronized after dropping %d messages", dropped)
 
     async def _listener_loop(self, client: MqttClientProtocol) -> None:
+        cmd_prefix = f"{self._config.base_topic}/cmd/"
         async for message in client.messages:
             topic = str(message.topic)
             if topic == self.ha_status_topic:
@@ -621,6 +901,9 @@ class MqttBridge:
                         "Home Assistant birth message received; republishing discovery and state"
                     )
                     await self._announce_online_and_discovery(client)
+                continue
+            if topic.startswith(cmd_prefix):
+                self._handle_command_message(message)
                 continue
             orphan_kind = self._orphan_kind(message)
             if orphan_kind is not None:

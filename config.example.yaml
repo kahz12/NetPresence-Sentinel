@@ -7,16 +7,19 @@ network:
   subnet: "192.168.1.0/24"
   gateway_ip: "192.168.1.1"
   # Optional: pin the router's legitimate MAC to protect `gateway_ip` against ARP spoofing
-  # (`IP_SPOOF`) and count it under `infra` in metrics instead of treating it as unknown.
+  # (`IP_SPOOF`), guard IPv6 Router Advertisements (`ROGUE_RA`), and count it under `infra`.
   gateway_mac: "aa:bb:cc:dd:ee:01"
+  # Enable Dual-Stack IPv6 presence (NDP/DHCPv6/mDNS-AAAA) and security (ROGUE_RA/NDP spoofing).
+  # When true and `bpf_filter` uses the default IPv4 filter, ICMPv6 NDP/RA and DHCPv6 are added.
+  ipv6_enabled: true
   # Kernel-level BPF filter restricting passive capture to L2/L3 discovery traffic.
   bpf_filter: "arp or (udp and (port 67 or port 68 or port 5353))"
 
 presence:
   # Presence hysteresis cycle: after `inactivity_threshold_sec` without traffic, a host moves
   # silently from HOME to GRACE (Home Assistant continues to show it online). During GRACE the
-  # prober sends unicast nudges (UDP/5353 and ARP) every `probe_interval_sec`; if the grace window
-  # expires with no reply, the device transitions to AWAY and absence is published.
+  # prober sends unicast nudges (UDP/5353, ARP, and ICMPv6 NS) every `probe_interval_sec`; if the
+  # grace window expires with no reply, the device transitions to AWAY and absence is published.
   inactivity_threshold_sec: 60
   probe_interval_sec: 20
   default_grace_period_sec: 240
@@ -47,6 +50,8 @@ mqtt:
   tls_insecure: false
   base_topic: "netpresence"
   discovery_prefix: "homeassistant"
+  # Expose interactive Home Assistant button entities over MQTT (clear alert, sweep, reload, reset).
+  commands_enabled: true
 
 telegram:
   enabled: false
@@ -54,9 +59,30 @@ telegram:
   # Accepts string or integer; group chats use negative IDs (for example `-1001234567890`).
   chat_id: ""
   # CRITICAL alerts are always delivered. This list adds extra event types regardless of severity:
-  # NEW_DEVICE, IP_SPOOF, ARP_MAC_MISMATCH, IOT_OFFLINE, PORT_DRIFT, ARP_STORM, or DNS_ANOMALY.
-  # On first boot every MAC absent from `devices` emits `NEW_DEVICE` (paced at 1 msg/s per chat).
+  # NEW_DEVICE, IP_SPOOF, ARP_MAC_MISMATCH, IOT_OFFLINE, PORT_DRIFT, ARP_STORM, DNS_ANOMALY,
+  # ROGUE_DHCP, or ROGUE_RA.
   notify_event_types: ["NEW_DEVICE"]
+
+notifications:
+  # Optional 24-hour window (`HH:MM-HH:MM`) muting WARNING/INFO on external channels; CRITICAL
+  # alerts always bypass quiet hours.
+  quiet_hours: null
+  # Optional IANA timezone for `quiet_hours` (defaults to the host local timezone).
+  timezone: null
+  # Coalesce bursts exceeding this many `NEW_DEVICE` alerts within `burst_window_sec` into one
+  # digest message (0 disables coalescing).
+  burst_digest_threshold: 3
+  burst_window_sec: 10.0
+  # Optional outbound webhooks supporting `ntfy`, `discord`, `slack`, or `generic` JSON payloads.
+  webhooks: []
+
+http:
+  # Optional local observability HTTP server (`/healthz`, `/metrics`, `/api/*`, offline UI).
+  # Binding outside loopback requires a non-empty `auth_token`.
+  enabled: false
+  host: "127.0.0.1"
+  port: 8787
+  auth_token: ""
 
 security:
   detect_unknown_macs: true
@@ -71,6 +97,10 @@ security:
   # proxy ARP devices, or dual-homed hosts on Ethernet + Wi-Fi): exempt from `ARP_MAC_MISMATCH`
   # and `IP_SPOOF`. Any MAC listed here can claim any IP without alerting, so include only your own.
   arp_proxy_macs: []
+  # Additional authorized DHCP servers (MAC, IPv4, or IPv6) beyond `gateway_ip`/`gateway_mac`.
+  authorized_dhcp_servers: []
+  # Additional router MACs authorized to emit ICMPv6 Router Advertisements beyond `gateway_mac`.
+  authorized_ra_routers: []
 
 dns:
   enabled: false
@@ -94,11 +124,15 @@ devices:
     slug: "cam_living_room"
     name: "Living Room Camera"
     role: "iot"
+    # Optional strict IoT policies (omit to use automatic baseline learning):
+    # expected_ports: [80, 554]
+    # allowed_domains: ["*.vendor.example", "pool.ntp.org"]
 
   - mac: "aa:bb:cc:dd:ee:30"
     slug: "home_server"
     name: "Home Server"
     role: "infra"
-    # Optional: router-reserved static IP. Any other MAC claiming it over ARP emits a CRITICAL
-    # `IP_SPOOF` alert. Recommended for the MQTT broker, Home Assistant, and DNS server.
+    # Optional: router-reserved static IPv4/IPv6. Any other MAC claiming it over ARP/NDP emits a
+    # CRITICAL `IP_SPOOF` alert. Recommended for the MQTT broker, Home Assistant, and DNS server.
     static_ip: "192.168.1.10"
+    # static_ipv6: "fd00::10"

@@ -8,7 +8,7 @@ import logging
 import signal
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,12 +17,19 @@ import httpx
 from pydantic import ValidationError
 
 from netpresence import __version__
-from netpresence.bridge.mqtt_client import ClientFactory, MqttBridge
-from netpresence.bridge.notifier import TelegramNotifier
+from netpresence.bridge.mqtt_client import ClientFactory, CommandAction, MqttBridge
+from netpresence.bridge.notifier import NotificationHub
 from netpresence.config import AppConfig, load_config
 from netpresence.core.security import PortScanner, SecurityMonitor
 from netpresence.core.state_engine import StateEngine
+from netpresence.discover import (
+    DiscoveredHost,
+    active_discover_hosts,
+    collect_untrusted_from_db,
+    format_discover_yaml,
+)
 from netpresence.health import has_systemd_notify, run_heartbeat, sd_notify
+from netpresence.http_server import HttpCallbacks, LocalHttpServer
 from netpresence.ingestor.dns_collector import DnsLogCollector
 from netpresence.ingestor.prober import ActiveProber, ProbeTransport, SweepTransport
 from netpresence.ingestor.sniffer import PacketSniffer, SnifferFactory
@@ -108,6 +115,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "so they are learned again from scratch."
         ),
     )
+    actions.add_argument(
+        "--discover",
+        action="store_true",
+        help=(
+            "Generate a paste-ready `devices:` YAML block from unknown hosts in SQLite "
+            "(combine with `--active` to run an on-demand ARP + mDNS scan first)."
+        ),
+    )
+    parser.add_argument(
+        "--active",
+        action="store_true",
+        help="Used with `--discover`: perform an active ARP sweep and mDNS browse before output.",
+    )
     parser.add_argument(
         "--limit",
         type=int,
@@ -163,11 +183,18 @@ async def format_status_report(config: AppConfig) -> str:
     for rec in ordered:
         role_text = effective_role(rec.role, rec.mac)
         label = rec.slug or ("gateway" if rec.mac == gateway_mac else "-")
-        ip_text = rec.last_ip or "-"
+        ip_text = rec.last_ip or rec.last_ipv6 or rec.ipv6_link_local or "-"
         vendor_text = rec.vendor or ("Randomized MAC" if rec.is_randomized else "-")
+        extras: list[str] = []
+        fp_parts = [part for part in (rec.device_model, rec.os_hint) if part]
+        if fp_parts:
+            extras.append(f"[{' / '.join(fp_parts)}]")
+        if rec.last_ip is not None and rec.last_ipv6 is not None:
+            extras.append(f"v6={rec.last_ipv6}")
+        extra_text = f" {' '.join(extras)}" if extras else ""
         lines.append(
             f"  [{rec.state.value:<5}] {role_text:<9} {label:<18} {rec.mac}  "
-            f"{ip_text:<15} {vendor_text} (last seen: {_format_utc(rec.last_seen)})"
+            f"{ip_text:<15} {vendor_text}{extra_text} (last seen: {_format_utc(rec.last_seen)})"
         )
     return "\n".join(lines)
 
@@ -212,6 +239,43 @@ async def reset_device_baseline(config: AppConfig, target: str) -> str:
     )
 
 
+async def format_discover_report(config: AppConfig, *, active: bool = False) -> str:
+    """Build the `devices:` YAML discovery snippet from SQLite or an active LAN scan."""
+    if active:
+        hosts = await active_discover_hosts(config)
+    else:
+        hosts = await collect_untrusted_from_db(config)
+    return format_discover_yaml(
+        hosts,
+        existing_slugs=[device.slug for device in config.devices],
+    )
+
+
+def find_restart_required_changes(old: AppConfig, new: AppConfig) -> list[str]:
+    """Return dotted names of transport/storage fields whose edits require a full restart."""
+    checks: tuple[tuple[str, object, object], ...] = (
+        ("network.interface", old.network.interface, new.network.interface),
+        ("network.bpf_filter", old.network.effective_bpf_filter, new.network.effective_bpf_filter),
+        ("network.ipv6_enabled", old.network.ipv6_enabled, new.network.ipv6_enabled),
+        ("storage.db_path", old.storage.db_path, new.storage.db_path),
+        ("mqtt.host", old.mqtt.host, new.mqtt.host),
+        ("mqtt.port", old.mqtt.port, new.mqtt.port),
+        ("mqtt.username", old.mqtt.username, new.mqtt.username),
+        ("mqtt.password", old.mqtt.password, new.mqtt.password),
+        ("mqtt.tls_enabled", old.mqtt.tls_enabled, new.mqtt.tls_enabled),
+        ("mqtt.ca_cert", old.mqtt.ca_cert, new.mqtt.ca_cert),
+        ("mqtt.tls_insecure", old.mqtt.tls_insecure, new.mqtt.tls_insecure),
+        ("mqtt.base_topic", old.mqtt.base_topic, new.mqtt.base_topic),
+        ("mqtt.discovery_prefix", old.mqtt.discovery_prefix, new.mqtt.discovery_prefix),
+        ("mqtt.client_id", old.mqtt.client_id, new.mqtt.client_id),
+        ("http.enabled", old.http.enabled, new.http.enabled),
+        ("http.host", old.http.host, new.http.host),
+        ("http.port", old.http.port, new.http.port),
+        ("dns.enabled", old.dns.enabled, new.dns.enabled),
+    )
+    return [name for name, prev, curr in checks if prev != curr]
+
+
 def describe_config(config: AppConfig, path: Path) -> str:
     """Render a human-readable summary of a validated configuration without secrets."""
     network = config.network
@@ -246,16 +310,34 @@ def describe_config(config: AppConfig, path: Path) -> str:
             tls_text = f"{tls_text}, ca_cert={mqtt.ca_cert}"
     else:
         tls_text = "no TLS"
+    ipv6_text = "enabled" if network.ipv6_enabled else "disabled"
+    if network.has_custom_ipv4_only_bpf:
+        ipv6_text = "enabled (warning: custom bpf_filter omits icmp6)"
+    notif = config.notifications
+    hooks_text = ", ".join(f"{h.name}({h.provider})" for h in notif.webhooks) or "none"
+    quiet_text = notif.quiet_hours or "off"
+    http_cfg = config.http
+    http_text = (
+        f"http://{http_cfg.host}:{http_cfg.port} "
+        f"({'auth token set' if http_cfg.auth_token.strip() else 'no auth token'})"
+        if http_cfg.enabled
+        else "disabled"
+    )
     return "\n".join(
         [
             f"Valid configuration: {path}",
-            f"  Network: interface {network.interface}, subnet {network.subnet}, gateway {gateway}",
+            f"  Network: interface {network.interface}, subnet {network.subnet}, "
+            f"gateway {gateway}, IPv6 {ipv6_text}",
             f"  MQTT: {mqtt.host}:{mqtt.port} ({tls_text}, base_topic={mqtt.base_topic}, "
-            f"discovery_prefix={mqtt.discovery_prefix}, client_id={mqtt.client_id})",
+            f"discovery_prefix={mqtt.discovery_prefix}, client_id={mqtt.client_id}, "
+            f"commands={'on' if mqtt.commands_enabled else 'off'})",
             f"  Devices: {len(config.devices)} ({roles_text})",
             f"  Protected static IPs: {static_text} (authorized ARP proxies: {proxies})",
             f"  Soft sweep: {sweep}",
             f"  Telegram: {telegram_text}",
+            f"  Notifications: webhooks={hooks_text}, quiet_hours={quiet_text}, "
+            f"burst_digest={notif.burst_digest_threshold}/{notif.burst_window_sec:.0f}s",
+            f"  HTTP server: {http_text}",
             f"  DNS correlation: {dns_text}",
             f"  Database: {config.storage.db_path} "
             f"(retention: history {config.storage.retention_days} days, "
@@ -273,17 +355,21 @@ async def run_daemon(
     probe_transport: ProbeTransport | None = None,
     sweep_transport: SweepTransport | None = None,
     telegram_transport: httpx.AsyncBaseTransport | None = None,
+    webhook_transport: httpx.AsyncBaseTransport | None = None,
     port_scanner: PortScanner | None = None,
     dns_transport: httpx.AsyncBaseTransport | None = None,
     heartbeat_file: Path | None = None,
     heartbeat_interval_sec: float = 15.0,
+    on_http_started: Callable[[int], None] | None = None,
 ) -> None:
     """Initialize and orchestrate all asynchronous daemon components until signaled to stop.
 
     When `heartbeat_file` is provided, the file is touched every `heartbeat_interval_sec` while
     BPF capture remains healthy and removed on shutdown.
     """
-    config = await asyncio.to_thread(load_config, config_path)
+    active_config = await asyncio.to_thread(load_config, config_path)
+    config = active_config
+    started_mono = time.monotonic()
     logger.info(
         "Starting NetPresence Sentinel v%s (iface=%s, broker=%s:%d%s, devices=%d)",
         __version__,
@@ -315,9 +401,11 @@ async def run_daemon(
         devices=config.devices,
         client_factory=client_factory,
     )
-    notifier = TelegramNotifier(
+    notifier = NotificationHub(
         config.telegram,
-        transport=telegram_transport,
+        config.notifications,
+        telegram_transport=telegram_transport,
+        webhook_transport=webhook_transport,
     )
     security_monitor = SecurityMonitor(
         config,
@@ -342,12 +430,177 @@ async def run_daemon(
         probe_transport=probe_transport,
         sweep_transport=sweep_transport,
     )
+    sweep_lock = asyncio.Lock()
+    reload_lock = asyncio.Lock()
+    reload_tasks: set[asyncio.Task[tuple[bool, str]]] = set()
+    dns_collector: DnsLogCollector | None = None
+    http_server: LocalHttpServer | None = None
+
+    async def _run_sweep_action() -> int:
+        if sweep_lock.locked():
+            logger.info("Subnet sweep already running; ignoring duplicate request")
+            return 0
+        async with sweep_lock:
+            return await prober.sweep_subnet(managed_stop)
+
+    async def _reset_baseline_action(target: str) -> tuple[int, int]:
+        cleaned = target.strip()
+        by_slug = {dev.slug: dev.mac for dev in active_config.devices}
+        mac = by_slug[cleaned] if cleaned in by_slug else normalize_mac(cleaned)
+        return await security_monitor.reset_iot_device_baseline(mac)
+
+    async def _reload_config_action() -> tuple[bool, str]:
+        nonlocal active_config
+        async with reload_lock:
+            try:
+                new_config = await asyncio.to_thread(load_config, config_path)
+            except (OSError, ValueError, ValidationError) as exc:
+                logger.error("Configuration reload rejected; keeping active config: %s", exc)
+                return False, str(exc)
+
+            restart_only = find_restart_required_changes(active_config, new_config)
+            if restart_only:
+                logger.warning(
+                    "Configuration reload applied dynamic changes, but these fields require a "
+                    "full restart: %s",
+                    ", ".join(restart_only),
+                )
+
+            # Preserve active broker transport/topic settings on the live MQTT session while
+            # allowing `commands_enabled` and `devices` changes to take effect immediately.
+            live_mqtt_cfg = active_config.mqtt.model_copy(
+                update={"commands_enabled": new_config.mqtt.commands_enabled}
+            )
+            security_monitor.reload_config(new_config)
+            await state_engine.reload_config(new_config)
+            prober.update_config(new_config.network, new_config.presence)
+            notifier.update_config(new_config.telegram, new_config.notifications)
+            if dns_collector is not None and new_config.dns.enabled:
+                dns_collector.update_config(new_config.dns)
+            if http_server is not None:
+                http_server.update_auth_token(new_config.http.auth_token)
+            await mqtt_bridge.update_configuration(live_mqtt_cfg, new_config.devices)
+            active_config = new_config
+
+            msg = f"Reloaded configuration ({len(new_config.devices)} devices)"
+            if restart_only:
+                msg = f"{msg}; restart required for: {', '.join(restart_only)}"
+            logger.info("%s", msg)
+            return True, msg
+
+    def _schedule_sighup_reload() -> None:
+        logger.info("Received SIGHUP; triggering hot configuration reload")
+        task = loop.create_task(_reload_config_action())
+        reload_tasks.add(task)
+        task.add_done_callback(reload_tasks.discard)
+
+    if hasattr(signal, "SIGHUP"):
+        try:
+            loop.add_signal_handler(signal.SIGHUP, _schedule_sighup_reload)
+            registered_signals.append(signal.SIGHUP)
+        except NotImplementedError:
+            logger.debug("SIGHUP is not supported on this event loop")
+
+    async def _handle_mqtt_command(action: CommandAction, target_slug: str | None) -> None:
+        if action == "clear_alert":
+            await security_monitor.clear_alert_now()
+        elif action == "sweep":
+            await _run_sweep_action()
+        elif action == "reset_baseline" and target_slug is not None:
+            match = next(
+                (
+                    dev
+                    for dev in active_config.devices
+                    if dev.slug == target_slug and dev.role == "iot"
+                ),
+                None,
+            )
+            if match is not None:
+                await security_monitor.reset_iot_device_baseline(match.mac)
+        elif action == "reload":
+            await _reload_config_action()
+
+    mqtt_bridge.set_command_handler(_handle_mqtt_command)
     sniffer = PacketSniffer(
         config.network,
         event_queue,
         sniffer_factory=sniffer_factory,
     )
-    dns_collector: DnsLogCollector | None = None
+
+    if config.http.enabled:
+
+        def _get_health_snapshot() -> dict[str, object]:
+            summary = state_engine.compute_metrics()
+            return {
+                "bpf_capturing": sniffer.is_capturing,
+                "mqtt_connected": mqtt_bridge.is_connected,
+                "uptime_sec": time.monotonic() - started_mono,
+                "devices_online": summary.online_total,
+                "metrics": summary.to_dict(),
+                "alert_counts": security_monitor.alert_counts,
+                "mqtt_dropped_total": mqtt_bridge.total_dropped,
+                "security_alert_active": mqtt_bridge.security_alert_active,
+            }
+
+        def _get_status_snapshot() -> dict[str, object]:
+            summary = state_engine.compute_metrics()
+            return {
+                "version": __version__,
+                "uptime_sec": round(time.monotonic() - started_mono, 1),
+                "bpf_capturing": sniffer.is_capturing,
+                "mqtt_connected": mqtt_bridge.is_connected,
+                "security_alert_active": mqtt_bridge.security_alert_active,
+                "metrics": summary.to_dict(),
+                "devices": state_engine.snapshot_devices(),
+            }
+
+        def _get_discover_snapshot() -> dict[str, object]:
+            devices = state_engine.snapshot_devices()
+            unknowns = [
+                DiscoveredHost(
+                    mac=str(d["mac"]),
+                    ip=d["ip"] if isinstance(d["ip"], str) else None,
+                    ipv6=(
+                        d["ipv6"]
+                        if isinstance(d["ipv6"], str)
+                        else (
+                            d["ipv6_link_local"] if isinstance(d["ipv6_link_local"], str) else None
+                        )
+                    ),
+                    vendor=d["vendor"] if isinstance(d["vendor"], str) else None,
+                    hostname=d["hostname"] if isinstance(d["hostname"], str) else None,
+                    device_model=d["model"] if isinstance(d["model"], str) else None,
+                    os_hint=d["os_hint"] if isinstance(d["os_hint"], str) else None,
+                    mdns_services=tuple(d["services"]) if isinstance(d["services"], list) else (),
+                    is_randomized=bool(d["is_randomized"]),
+                    last_seen=float(d["last_seen"]),
+                )
+                for d in devices
+                if d["role"] == "untrusted"
+            ]
+            yaml_snippet = format_discover_yaml(
+                unknowns,
+                existing_slugs=[dev.slug for dev in active_config.devices],
+            )
+            return {
+                "count": len(unknowns),
+                "devices": [d for d in devices if d["role"] == "untrusted"],
+                "yaml": yaml_snippet,
+            }
+
+        http_server = LocalHttpServer(
+            config.http,
+            HttpCallbacks(
+                get_health=_get_health_snapshot,
+                get_status=_get_status_snapshot,
+                get_events=lambda limit: repository.list_recent_events(limit=limit),
+                get_discover=_get_discover_snapshot,
+                on_clear_alert=security_monitor.clear_alert_now,
+                on_sweep=_run_sweep_action,
+                on_reload=_reload_config_action,
+                on_reset_baseline=_reset_baseline_action,
+            ),
+        )
 
     try:
         # Deliberately sequential bootstrap before spawning the TaskGroup: verify SQLite access
@@ -358,8 +611,10 @@ async def run_daemon(
         await state_engine.initialize()
         await sniffer.start()
         security_monitor.set_host_binding_provider(sniffer.host_binding)
-        # Seed the host's own IPv4 immediately so it is protected before `StateEngine` processes
-        # its first captured packet rather than waiting for `SecurityMonitor.run()`'s first tick.
+        security_monitor.set_host_bindings_provider(sniffer.host_bindings)
+        # Seed the host's own IPv4/IPv6 addresses immediately so they are protected before
+        # `StateEngine` processes its first captured packet rather than waiting for
+        # `SecurityMonitor.run()`'s first tick.
         security_monitor.refresh_host_binding()
         # Under systemd (`Type=notify`), `READY=1` is sent only after SQLite and the BPF socket are
         # live; `run_heartbeat` then keeps the service watchdog fed with periodic `WATCHDOG=1`.
@@ -415,6 +670,11 @@ async def run_daemon(
                 on_cursor_advanced=_persist_dns_cursor,
             )
 
+        if http_server is not None:
+            await http_server.start()
+            if on_http_started is not None and http_server.bound_port is not None:
+                on_http_started(http_server.bound_port)
+
         async with asyncio.TaskGroup() as task_group:
             task_group.create_task(mqtt_bridge.connect_and_run(managed_stop))
             task_group.create_task(state_engine.run(managed_stop))
@@ -435,6 +695,10 @@ async def run_daemon(
                     )
                 )
     finally:
+        if reload_tasks:
+            await asyncio.gather(*list(reload_tasks), return_exceptions=True)
+        if http_server is not None:
+            await http_server.stop()
         await sniffer.stop()
         if dns_collector is not None:
             await dns_collector.close()
@@ -465,6 +729,9 @@ def cli(argv: Sequence[str] | None = None) -> None:
             return
         if args.reset_baseline is not None:
             print(asyncio.run(reset_device_baseline(load_config(args.config), args.reset_baseline)))
+            return
+        if args.discover:
+            print(asyncio.run(format_discover_report(load_config(args.config), active=args.active)))
             return
         asyncio.run(run_daemon(args.config, heartbeat_file=args.heartbeat_file))
     except (OSError, aiosqlite.Error, ValueError, ValidationError, RuntimeError) as exc:

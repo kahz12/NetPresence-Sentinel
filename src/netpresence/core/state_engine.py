@@ -6,10 +6,12 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from netpresence.bridge.mqtt_client import MqttBridge
 from netpresence.config import AppConfig, PresenceConfig
 from netpresence.core.security import SecurityMonitor
+from netpresence.fingerprinting import merge_mdns_services
 from netpresence.models import (
     DeviceRole,
     GraceTarget,
@@ -64,6 +66,11 @@ class _TrackedDevice:
     vendor: str | None = None
     last_ip: str | None = None
     hostname: str | None = None
+    last_ipv6: str | None = None
+    ipv6_link_local: str | None = None
+    device_model: str | None = None
+    os_hint: str | None = None
+    mdns_services: tuple[str, ...] = ()
     first_seen: float = 0.0
     last_seen: float = 0.0
     last_activity_mono: float = 0.0
@@ -197,6 +204,11 @@ class StateEngine:
                         tracked.vendor = record.vendor or tracked.vendor
                         tracked.last_ip = record.last_ip
                         tracked.hostname = record.hostname
+                        tracked.last_ipv6 = record.last_ipv6
+                        tracked.ipv6_link_local = record.ipv6_link_local
+                        tracked.device_model = record.device_model
+                        tracked.os_hint = record.os_hint
+                        tracked.mdns_services = record.mdns_services
                         tracked.first_seen = record.first_seen
                         tracked.last_seen = record.last_seen
                         tracked.last_activity_mono = activity_mono
@@ -217,6 +229,11 @@ class StateEngine:
                             vendor=record.vendor or lookup_vendor(record.mac),
                             last_ip=record.last_ip,
                             hostname=record.hostname,
+                            last_ipv6=record.last_ipv6,
+                            ipv6_link_local=record.ipv6_link_local,
+                            device_model=record.device_model,
+                            os_hint=record.os_hint,
+                            mdns_services=record.mdns_services,
                             first_seen=record.first_seen,
                             last_seen=record.last_seen,
                             last_activity_mono=activity_mono,
@@ -242,6 +259,11 @@ class StateEngine:
                         hostname=tracked.hostname,
                         is_randomized=is_randomized_mac(tracked.mac),
                         state=tracked.state,
+                        last_ipv6=tracked.last_ipv6,
+                        ipv6_link_local=tracked.ipv6_link_local,
+                        device_model=tracked.device_model,
+                        os_hint=tracked.os_hint,
+                        mdns_services=tracked.mdns_services,
                     )
                     tracked.last_persisted_at = ts
 
@@ -279,7 +301,14 @@ class StateEngine:
                             last_ip=tracked.last_ip,
                         )
                     )
+                if tracked.slug is not None:
+                    await self._mqtt_bridge.publish_device_attrs(
+                        tracked.slug,
+                        self._build_device_attrs(tracked),
+                    )
             await self._mqtt_bridge.publish_metrics(self.compute_metrics())
+            unknown_count, unknown_entries = self.get_online_unknown_devices()
+            await self._mqtt_bridge.publish_unknown_devices(unknown_count, unknown_entries)
 
     def get_device_state(self, mac: str) -> PresenceState | None:
         """Return the current FSM state for `mac`, or `None` if untracked."""
@@ -287,18 +316,27 @@ class StateEngine:
         return tracked.state if tracked is not None else None
 
     def get_grace_targets(self) -> list[GraceTarget]:
-        """Return known devices in `GRACE` with an IPv4 address eligible for unicast probing.
+        """Return known devices in `GRACE` with an IPv4 or link-local IPv6 address to probe.
 
         `untrusted` devices are excluded so the daemon never sends active unicast wake packets to
         guest or neighboring hardware.
         """
+        ipv6_enabled = self._config.network.ipv6_enabled
         return [
-            GraceTarget(mac=tracked.mac, ip=tracked.last_ip, slug=tracked.slug)
+            GraceTarget(
+                mac=tracked.mac,
+                ip=tracked.last_ip,
+                slug=tracked.slug,
+                ipv6_link_local=tracked.ipv6_link_local,
+            )
             for tracked in self._devices.values()
             if (
                 tracked.state == PresenceState.GRACE
-                and tracked.last_ip is not None
                 and tracked.role != "untrusted"
+                and (
+                    tracked.last_ip is not None
+                    or (ipv6_enabled and tracked.ipv6_link_local is not None)
+                )
             )
         ]
 
@@ -310,6 +348,8 @@ class StateEngine:
                 ip=tracked.last_ip,
                 slug=tracked.slug,
                 state=tracked.state,
+                ipv6=tracked.last_ipv6,
+                ipv6_link_local=tracked.ipv6_link_local,
             )
             for tracked in self._devices.values()
             if (
@@ -319,6 +359,171 @@ class StateEngine:
                 and tracked.slug is not None
             )
         ]
+
+    def _build_device_attrs(self, tracked: _TrackedDevice) -> dict[str, Any]:
+        return {
+            "mac": tracked.mac,
+            "ip": tracked.last_ip,
+            "ipv6": tracked.last_ipv6,
+            "vendor": tracked.vendor,
+            "hostname": tracked.hostname,
+            "model": tracked.device_model,
+            "os_hint": tracked.os_hint,
+            "services": list(tracked.mdns_services),
+        }
+
+    def get_online_unknown_devices(self, *, limit: int = 10) -> tuple[int, list[dict[str, Any]]]:
+        """Return `(total_count, recent_entries)` for online `untrusted` hosts."""
+        gateway_mac = self._config.network.gateway_mac
+        unknowns = [
+            tracked
+            for tracked in self._devices.values()
+            if (
+                tracked.role == "untrusted"
+                and tracked.mac != gateway_mac
+                and tracked.state in (PresenceState.HOME, PresenceState.GRACE)
+            )
+        ]
+        unknowns.sort(key=lambda item: item.last_seen, reverse=True)
+        entries = [
+            {
+                "mac": tracked.mac,
+                "ip": tracked.last_ip,
+                "ipv6": tracked.last_ipv6,
+                "vendor": tracked.vendor,
+                "model": tracked.device_model,
+                "os_hint": tracked.os_hint,
+                "hostname": tracked.hostname,
+                "is_randomized": is_randomized_mac(tracked.mac),
+            }
+            for tracked in unknowns[:limit]
+        ]
+        return len(unknowns), entries
+
+    def snapshot_devices(self) -> list[dict[str, Any]]:
+        """Return a JSON-serializable snapshot of all tracked devices ordered by state and name."""
+        gateway_mac = self._config.network.gateway_mac
+        state_order = {PresenceState.HOME: 0, PresenceState.GRACE: 1, PresenceState.AWAY: 2}
+        ordered = sorted(
+            self._devices.values(),
+            key=lambda item: (state_order[item.state], item.role, item.slug or item.mac),
+        )
+        return [
+            {
+                "mac": tracked.mac,
+                "slug": tracked.slug,
+                "name": tracked.name,
+                "role": (
+                    "infra"
+                    if tracked.role == "untrusted" and tracked.mac == gateway_mac
+                    else tracked.role
+                ),
+                "state": tracked.state.value,
+                "ip": tracked.last_ip,
+                "ipv6": tracked.last_ipv6,
+                "ipv6_link_local": tracked.ipv6_link_local,
+                "vendor": tracked.vendor,
+                "hostname": tracked.hostname,
+                "model": tracked.device_model,
+                "os_hint": tracked.os_hint,
+                "services": list(tracked.mdns_services),
+                "is_randomized": is_randomized_mac(tracked.mac),
+                "first_seen": tracked.first_seen,
+                "last_seen": tracked.last_seen,
+            }
+            for tracked in ordered
+        ]
+
+    async def reload_config(self, new_config: AppConfig) -> None:
+        """Apply updated `devices` and `presence` settings live while preserving active states."""
+        self._config = new_config
+        self._arp_proxy_macs = frozenset(new_config.security.arp_proxy_macs)
+        configured_by_mac = {device.mac: device for device in new_config.devices}
+
+        # Demote retired devices in memory while preserving their observed presence and metadata.
+        for mac, tracked in self._devices.items():
+            if mac not in configured_by_mac and tracked.role != "untrusted":
+                tracked.slug = None
+                tracked.name = None
+                tracked.role = "untrusted"
+                tracked.grace_period_sec = _resolve_grace_period(
+                    new_config.presence,
+                    "untrusted",
+                    None,
+                )
+
+        for device_cfg in new_config.devices:
+            tracked_opt = self._devices.get(device_cfg.mac)
+            grace = _resolve_grace_period(
+                new_config.presence,
+                device_cfg.role,
+                device_cfg.grace_period_sec,
+            )
+            if tracked_opt is not None:
+                tracked_opt.slug = device_cfg.slug
+                tracked_opt.name = device_cfg.name
+                tracked_opt.role = device_cfg.role
+                tracked_opt.grace_period_sec = grace
+            else:
+                self._devices[device_cfg.mac] = _TrackedDevice(
+                    mac=device_cfg.mac,
+                    slug=device_cfg.slug,
+                    name=device_cfg.name,
+                    role=device_cfg.role,
+                    grace_period_sec=grace,
+                    vendor=lookup_vendor(device_cfg.mac),
+                )
+
+        if self._repository is not None:
+            async with self._repository.batch():
+                await self._repository.demote_unconfigured_devices(list(configured_by_mac))
+                await self._repository.prune_orphan_iot_baselines(
+                    [dev.mac for dev in new_config.devices if dev.role == "iot"]
+                )
+                for device_cfg in new_config.devices:
+                    tracked = self._devices[device_cfg.mac]
+                    await self._repository.upsert_device(
+                        mac=tracked.mac,
+                        timestamp=tracked.last_seen,
+                        slug=tracked.slug,
+                        name=tracked.name,
+                        role=tracked.role,
+                        vendor=tracked.vendor,
+                        last_ip=tracked.last_ip,
+                        hostname=tracked.hostname,
+                        is_randomized=is_randomized_mac(tracked.mac),
+                        state=tracked.state,
+                        last_ipv6=tracked.last_ipv6,
+                        ipv6_link_local=tracked.ipv6_link_local,
+                        device_model=tracked.device_model,
+                        os_hint=tracked.os_hint,
+                        mdns_services=tracked.mdns_services,
+                    )
+
+        if self._mqtt_bridge is not None:
+            now = self._clock()
+            for device_cfg in new_config.devices:
+                tracked = self._devices[device_cfg.mac]
+                is_online = tracked.state in (PresenceState.HOME, PresenceState.GRACE)
+                await self._mqtt_bridge.publish_presence(
+                    StateTransition(
+                        mac=tracked.mac,
+                        slug=tracked.effective_slug,
+                        role=tracked.role,
+                        previous_state=PresenceState.AWAY if is_online else PresenceState.GRACE,
+                        new_state=PresenceState.HOME if is_online else PresenceState.AWAY,
+                        timestamp=now,
+                        last_ip=tracked.last_ip,
+                    )
+                )
+                if tracked.slug is not None:
+                    await self._mqtt_bridge.publish_device_attrs(
+                        tracked.slug,
+                        self._build_device_attrs(tracked),
+                    )
+            await self._mqtt_bridge.publish_metrics(self.compute_metrics())
+            unknown_count, unknown_entries = self.get_online_unknown_devices()
+            await self._mqtt_bridge.publish_unknown_devices(unknown_count, unknown_entries)
 
     def compute_metrics(self) -> MetricsSummary:
         """Compute counts of online devices across `HOME` and `GRACE` states.
@@ -358,24 +563,35 @@ class StateEngine:
     async def process_event(self, event: NetworkEvent) -> StateTransition | None:
         """Process a `NetworkEvent` and return a `StateTransition` if internal state changed."""
         forged = event.is_forged_arp(self._arp_proxy_macs)
+        skip_presence = forged or event.is_dhcp_server_reply
         batch_ctx = (
             self._repository.batch() if self._repository is not None else contextlib.nullcontext()
         )
         async with batch_ctx:
             if self._security_monitor is not None:
-                # For legitimate frames `StateEngine` upserts the device right below; letting
-                # `SecurityMonitor` skip its redundant upsert avoids writing twice per `NEW_DEVICE`.
-                await self._security_monitor.inspect_event(event, persist_new_device=forged)
+                # For legitimate client frames `StateEngine` upserts the device right below;
+                # letting `SecurityMonitor` skip its redundant upsert avoids writing twice per
+                # `NEW_DEVICE`. Forged frames and DHCP server replies bypass presence updates so
+                # `SecurityMonitor` handles any persistence for newly seen senders.
+                await self._security_monitor.inspect_event(
+                    event,
+                    persist_new_device=skip_presence,
+                )
 
-            # A forged ARP frame whose `hwsrc` disagrees with the Ethernet source (and is not from
-            # an authorized ARP proxy) must never mark the claimed MAC present or overwrite its IP.
+            # A forged ARP/NDP frame whose inner MAC disagrees with the Ethernet source (outside
+            # authorized ARP proxies) must never mark the claimed MAC present or overwrite its IP.
             if forged:
                 logger.debug(
-                    "Ignored forged ARP frame for presence (hwsrc=%s, frame_mac=%s, ip=%s)",
+                    "Ignored forged L2 frame for presence (source=%s, inner_mac=%s, frame_mac=%s)",
+                    event.source,
                     event.mac,
                     event.frame_mac,
-                    event.ip,
                 )
+                return None
+
+            # DHCP server replies (BOOTREPLY / DHCPv6 Advertise & Reply) are inspected for rogue
+            # DHCP servers above, but do not represent live client presence on the segment.
+            if event.is_dhcp_server_reply:
                 return None
 
             event_mono = self._resolve_event_mono(event)
@@ -396,6 +612,11 @@ class StateEngine:
                     vendor=lookup_vendor(event.mac),
                     last_ip=event.ip,
                     hostname=event.hostname,
+                    last_ipv6=event.ipv6,
+                    ipv6_link_local=event.ipv6_link_local,
+                    device_model=event.device_model,
+                    os_hint=event.os_hint,
+                    mdns_services=event.mdns_services,
                     first_seen=event.timestamp,
                     last_seen=event.timestamp,
                     last_activity_mono=event_mono,
@@ -417,6 +638,26 @@ class StateEngine:
             if event.hostname is not None and event.hostname != tracked.hostname:
                 tracked.hostname = event.hostname
                 metadata_changed = True
+            if event.ipv6 is not None and event.ipv6 != tracked.last_ipv6:
+                tracked.last_ipv6 = event.ipv6
+                metadata_changed = True
+            if (
+                event.ipv6_link_local is not None
+                and event.ipv6_link_local != tracked.ipv6_link_local
+            ):
+                tracked.ipv6_link_local = event.ipv6_link_local
+                metadata_changed = True
+            if event.device_model is not None and event.device_model != tracked.device_model:
+                tracked.device_model = event.device_model
+                metadata_changed = True
+            if event.os_hint is not None and event.os_hint != tracked.os_hint:
+                tracked.os_hint = event.os_hint
+                metadata_changed = True
+            if event.mdns_services:
+                merged_services = merge_mdns_services(tracked.mdns_services, event.mdns_services)
+                if merged_services != tracked.mdns_services:
+                    tracked.mdns_services = merged_services
+                    metadata_changed = True
 
             tracked.state = PresenceState.HOME
             tracked.grace_entered_at = None
@@ -439,10 +680,27 @@ class StateEngine:
                     hostname=tracked.hostname,
                     is_randomized=is_randomized_mac(tracked.mac),
                     state=tracked.state,
+                    last_ipv6=tracked.last_ipv6,
+                    ipv6_link_local=tracked.ipv6_link_local,
+                    device_model=tracked.device_model,
+                    os_hint=tracked.os_hint,
+                    mdns_services=tracked.mdns_services,
                 )
                 tracked.last_persisted_at = tracked.last_seen
 
             if previous_state == PresenceState.HOME:
+                if metadata_changed and self._mqtt_bridge is not None:
+                    if tracked.role != "untrusted" and tracked.slug is not None:
+                        await self._mqtt_bridge.publish_device_attrs(
+                            tracked.slug,
+                            self._build_device_attrs(tracked),
+                        )
+                    elif tracked.role == "untrusted":
+                        unknown_count, unknown_entries = self.get_online_unknown_devices()
+                        await self._mqtt_bridge.publish_unknown_devices(
+                            unknown_count,
+                            unknown_entries,
+                        )
                 return None
 
             transition = StateTransition(
@@ -475,7 +733,14 @@ class StateEngine:
 
         if previous_state == PresenceState.AWAY and self._mqtt_bridge is not None:
             await self._mqtt_bridge.publish_presence(transition)
+            if tracked.role != "untrusted" and tracked.slug is not None:
+                await self._mqtt_bridge.publish_device_attrs(
+                    tracked.slug,
+                    self._build_device_attrs(tracked),
+                )
             await self._mqtt_bridge.publish_metrics(self.compute_metrics())
+            unknown_count, unknown_entries = self.get_online_unknown_devices()
+            await self._mqtt_bridge.publish_unknown_devices(unknown_count, unknown_entries)
 
         logger.info(
             "Transition %s (%s): %s -> HOME (source=%s, ip=%s)",
@@ -483,7 +748,7 @@ class StateEngine:
             tracked.mac,
             previous_state.value,
             event.source,
-            tracked.last_ip,
+            tracked.last_ip or tracked.last_ipv6 or tracked.ipv6_link_local,
         )
         return transition
 
@@ -569,7 +834,17 @@ class StateEngine:
                         )
                     if self._mqtt_bridge is not None:
                         await self._mqtt_bridge.publish_presence(transition)
+                        if tracked.role != "untrusted" and tracked.slug is not None:
+                            await self._mqtt_bridge.publish_device_attrs(
+                                tracked.slug,
+                                self._build_device_attrs(tracked),
+                            )
                         await self._mqtt_bridge.publish_metrics(self.compute_metrics())
+                        unknown_count, unknown_entries = self.get_online_unknown_devices()
+                        await self._mqtt_bridge.publish_unknown_devices(
+                            unknown_count,
+                            unknown_entries,
+                        )
                     if self._security_monitor is not None:
                         await self._security_monitor.report_iot_offline(
                             transition,
@@ -657,6 +932,11 @@ class StateEngine:
                         last_seen=tracked.last_seen,
                         last_ip=tracked.last_ip,
                         hostname=tracked.hostname,
+                        last_ipv6=tracked.last_ipv6,
+                        ipv6_link_local=tracked.ipv6_link_local,
+                        device_model=tracked.device_model,
+                        os_hint=tracked.os_hint,
+                        mdns_services=tracked.mdns_services,
                     )
                     tracked.last_persisted_at = tracked.last_seen
 

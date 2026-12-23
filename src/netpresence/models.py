@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
-EventSource = Literal["arp", "dhcp", "mdns", "probe"]
+EventSource = Literal["arp", "dhcp", "mdns", "probe", "ndp", "dhcp6"]
 # `ConfiguredDeviceRole` restricts the roles accepted in `config.yaml`. `DeviceRole` extends it
 # with `untrusted`, which is assigned solely at runtime to unknown or retired MAC addresses.
 ConfiguredDeviceRole = Literal["person", "iot", "infra"]
 DeviceRole = Literal["person", "iot", "infra", "untrusted"]
 AlertSeverity = Literal["INFO", "WARNING", "CRITICAL"]
 DnsProvider = Literal["adguard", "pihole", "pihole_v5"]
+WebhookProvider = Literal["ntfy", "discord", "slack", "generic"]
 SecurityEventType = Literal[
     "NEW_DEVICE",
     "IP_SPOOF",
@@ -20,6 +21,8 @@ SecurityEventType = Literal[
     "PORT_DRIFT",
     "ARP_STORM",
     "DNS_ANOMALY",
+    "ROGUE_DHCP",
+    "ROGUE_RA",
 ]
 
 MAC_REGEX = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
@@ -65,9 +68,10 @@ class PresenceState(StrEnum):
 class NetworkEvent:
     """Immutable network observation produced by the sniffer or prober for `event_queue`.
 
-    `mac` identifies the logical host. For ARP packets it carries the sender hardware address from
-    the ARP payload (`hwsrc`), while `frame_mac` preserves the outer Ethernet source address so
-    security rules can compare L2 headers against ARP claims.
+    `mac` identifies the logical host. For ARP and ICMPv6 NDP packets it carries the hardware
+    address declared inside the protocol payload (`hwsrc` or NDP Link-Layer Address option), while
+    `frame_mac` preserves the outer Ethernet source address so security rules can compare L2
+    headers against inner claims.
     """
 
     timestamp: float
@@ -78,6 +82,14 @@ class NetworkEvent:
     is_gratuitous_arp: bool = False
     frame_mac: str | None = None
     monotonic_ts: float | None = None
+    ipv6: str | None = None
+    ipv6_link_local: str | None = None
+    is_dhcp_server_reply: bool = False
+    offered_ip: str | None = None
+    is_router_advertisement: bool = False
+    device_model: str | None = None
+    os_hint: str | None = None
+    mdns_services: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # `object.__setattr__` canonicalizes fields during construction of a frozen dataclass while
@@ -95,9 +107,18 @@ class NetworkEvent:
         """
         return self.source == "arp" and self.frame_mac is not None and self.frame_mac != self.mac
 
+    @property
+    def l2_mac_mismatch(self) -> bool:
+        """Return whether an ARP or NDP packet disagrees with its outer Ethernet source address."""
+        return (
+            self.source in ("arp", "ndp")
+            and self.frame_mac is not None
+            and self.frame_mac != self.mac
+        )
+
     def is_forged_arp(self, arp_proxy_macs: frozenset[str] = frozenset()) -> bool:
-        """Return whether an ARP frame has a MAC mismatch from an unauthorized L2 sender."""
-        return self.arp_mac_mismatch and self.frame_mac not in arp_proxy_macs
+        """Return whether an ARP/NDP frame has an L2 MAC mismatch from an unauthorized sender."""
+        return self.l2_mac_mismatch and self.frame_mac not in arp_proxy_macs
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +192,11 @@ class DeviceRecord:
     first_seen: float
     last_seen: float
     state: PresenceState
+    last_ipv6: str | None = None
+    ipv6_link_local: str | None = None
+    device_model: str | None = None
+    os_hint: str | None = None
+    mdns_services: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mac", normalize_mac(self.mac))
@@ -181,8 +207,9 @@ class GraceTarget:
     """Known device currently in `GRACE` eligible for active unicast probing."""
 
     mac: str
-    ip: str
+    ip: str | None = None
     slug: str | None = None
+    ipv6_link_local: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mac", normalize_mac(self.mac))
@@ -193,13 +220,15 @@ class IotScanTarget:
     """Online IoT device (`HOME` or `GRACE`) with a known IPv4 address.
 
     Port-drift audits inspect only `HOME` devices to avoid building empty baselines while asleep;
-    DNS correlation matches both `HOME` and `GRACE`.
+    DNS correlation matches both `HOME` and `GRACE` across IPv4 and IPv6 addresses.
     """
 
     mac: str
     ip: str
     slug: str
     state: PresenceState = PresenceState.HOME
+    ipv6: str | None = None
+    ipv6_link_local: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mac", normalize_mac(self.mac))

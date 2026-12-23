@@ -16,6 +16,7 @@ WorkingDirectory=/opt/netpresence-sentinel
 # mounts the rest of the filesystem read-only.
 Environment="XDG_CACHE_HOME=/tmp"
 ExecStart=/opt/netpresence-sentinel/.venv/bin/netpresence --config /opt/netpresence-sentinel/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

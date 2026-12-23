@@ -215,8 +215,8 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
     assert dhcp_event.ip == "192.168.1.55"
     assert dhcp_event.hostname == "iphone-ale"
 
-    # Server DHCP reply (BOOTREPLY) is discarded: sent by the router, so it does not prove client
-    # presence on the LAN.
+    # Server DHCP reply (BOOTREPLY) is tagged with `is_dhcp_server_reply=True` so `SecurityMonitor`
+    # can detect rogue DHCP servers while `StateEngine` ignores it for client presence.
     dhcp_reply_raw = Ether(
         bytes(
             Ether(src="aa:bb:cc:dd:ee:01", dst="aa:bb:cc:dd:ee:12")
@@ -226,7 +226,13 @@ def test_parse_packet_arp_dhcp_mdns_and_filtering() -> None:
             / DHCP(options=[("message-type", "ack"), "end"])
         )
     )
-    assert parse_packet(dhcp_reply_raw, now=103.0) is None
+    reply_event = parse_packet(dhcp_reply_raw, now=103.0)
+    assert reply_event is not None
+    assert reply_event.source == "dhcp"
+    assert reply_event.mac == "aa:bb:cc:dd:ee:01"
+    assert reply_event.ip == "192.168.1.1"
+    assert reply_event.is_dhcp_server_reply is True
+    assert reply_event.offered_ip == "192.168.1.55"
 
     # mDNS response with an A record: `<host>.local` is stripped of its `.local` suffix.
     mdns_raw = Ether(
@@ -636,3 +642,353 @@ def test_arp_sweep_batch_parses_replies_and_survives_missing_interface(
         prober_module._send_udp_and_arp_nudge("nonexistent0", "127.0.0.1", "aa:bb:cc:dd:ee:10")
         is False
     )
+
+
+async def test_repository_migrates_v1_database_and_supports_v1_readonly(tmp_path: Path) -> None:
+    """Migrate a pre-v2 SQLite database in place while keeping read-only v1 access working."""
+    import aiosqlite
+
+    from netpresence.storage.repository import SCHEMA_VERSION
+
+    db_path = tmp_path / "legacy_v1.db"
+    v1_schema = """
+    CREATE TABLE devices (
+        mac TEXT PRIMARY KEY,
+        slug TEXT UNIQUE,
+        name TEXT,
+        role TEXT NOT NULL DEFAULT 'untrusted',
+        vendor TEXT,
+        last_ip TEXT,
+        hostname TEXT,
+        is_randomized INTEGER NOT NULL DEFAULT 0,
+        first_seen REAL NOT NULL,
+        last_seen REAL NOT NULL,
+        state TEXT NOT NULL DEFAULT 'AWAY'
+    );
+    CREATE TABLE events_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp REAL NOT NULL,
+        mac TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE iot_port_baseline (
+        mac TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        first_seen REAL NOT NULL,
+        last_seen REAL NOT NULL,
+        PRIMARY KEY (mac, port)
+    );
+    CREATE TABLE iot_dns_baseline (
+        mac TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        first_seen REAL NOT NULL,
+        last_seen REAL NOT NULL,
+        hit_count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (mac, domain)
+    );
+    CREATE TABLE daemon_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """
+
+    async with aiosqlite.connect(db_path) as raw_conn:
+        await raw_conn.executescript(v1_schema)
+        await raw_conn.execute(
+            """
+            INSERT INTO devices (
+                mac, slug, name, role, vendor, last_ip, hostname,
+                is_randomized, first_seen, last_seen, state
+            )
+            VALUES (
+                'aa:bb:cc:dd:ee:10', 'phone', 'Phone', 'person', 'Apple',
+                '192.168.1.50', 'iphone', 0, 1000.0, 1050.0, 'HOME'
+            )
+            """
+        )
+        await raw_conn.commit()
+
+    # Read-only CLI inspection works on an unmigrated v1 database without touching the file.
+    async with DeviceRepository(db_path, read_only=True) as ro_repo:
+        assert await ro_repo.get_schema_version() == 0
+        legacy_row = await ro_repo.get_device("aa:bb:cc:dd:ee:10")
+        assert legacy_row is not None
+        assert legacy_row.last_ip == "192.168.1.50"
+        assert legacy_row.last_ipv6 is None
+        assert legacy_row.ipv6_link_local is None
+        assert legacy_row.device_model is None
+        assert legacy_row.os_hint is None
+        assert legacy_row.mdns_services == ()
+
+    # Read-write connect migrates schema v1 -> v2 in place while preserving existing rows.
+    async with DeviceRepository(db_path) as rw_repo:
+        assert await rw_repo.get_schema_version() == SCHEMA_VERSION
+        migrated = await rw_repo.get_device("aa:bb:cc:dd:ee:10")
+        assert migrated is not None
+        assert migrated.slug == "phone"
+        assert migrated.first_seen == 1000.0
+
+        await rw_repo.upsert_device(
+            mac="aa:bb:cc:dd:ee:10",
+            timestamp=1100.0,
+            last_ipv6="2001:db8::50",
+            ipv6_link_local="fe80::10",
+            device_model="Apple iPhone (iPhone15,2)",
+            os_hint="iOS",
+            mdns_services=("_companion-link._tcp", "_airplay._tcp"),
+            state=PresenceState.HOME,
+        )
+        # Subsequent metadata-free update preserves all five v2 columns via SQL `COALESCE`.
+        await rw_repo.update_device_state(
+            "aa:bb:cc:dd:ee:10",
+            PresenceState.GRACE,
+            last_seen=1200.0,
+        )
+        enriched = await rw_repo.get_device("aa:bb:cc:dd:ee:10")
+        assert enriched is not None
+        assert enriched.state == PresenceState.GRACE
+        assert enriched.last_ipv6 == "2001:db8::50"
+        assert enriched.ipv6_link_local == "fe80::10"
+        assert enriched.device_model == "Apple iPhone (iPhone15,2)"
+        assert enriched.os_hint == "iOS"
+        assert enriched.mdns_services == ("_airplay._tcp", "_companion-link._tcp")
+
+    # Re-opening an already-migrated database is idempotent.
+    async with DeviceRepository(db_path) as reopened:
+        assert await reopened.get_schema_version() == SCHEMA_VERSION
+        devices = await reopened.list_devices()
+        assert len(devices) == 1
+        assert devices[0].device_model == "Apple iPhone (iPhone15,2)"
+
+
+def test_parse_packet_ipv6_ndp_dhcp6_and_passive_fingerprints() -> None:
+    """Parse ICMPv6 NDP/RA/DAD, DHCPv6 client/server, and passive mDNS/DHCPv4 fingerprints."""
+    from scapy.layers.dhcp6 import (
+        DHCP6_Advertise,
+        DHCP6_Solicit,
+        DHCP6OptClientFQDN,
+        DHCP6OptIA_NA,
+        DHCP6OptIAAddress,
+    )
+    from scapy.layers.inet6 import (
+        ICMPv6ND_NA,
+        ICMPv6ND_NS,
+        ICMPv6ND_RA,
+        ICMPv6NDOptDstLLAddr,
+        ICMPv6NDOptSrcLLAddr,
+        IPv6,
+    )
+
+    # DAD Neighbor Solicitation from `::` proves L2 MAC presence without polluting IPv6 addresses.
+    dad_ns = Ether(
+        bytes(
+            Ether(src="aa:bb:cc:dd:ee:40", dst="33:33:ff:00:00:40")
+            / IPv6(src="::", dst="ff02::1:ff00:40")
+            / ICMPv6ND_NS(tgt="fe80::40")
+        )
+    )
+    dad_event = parse_packet(dad_ns, now=200.0)
+    assert dad_event is not None
+    assert dad_event.source == "ndp"
+    assert dad_event.mac == "aa:bb:cc:dd:ee:40"
+    assert dad_event.ipv6 is None
+    assert dad_event.ipv6_link_local is None
+    assert dad_event.is_router_advertisement is False
+
+    # Neighbor Advertisement with mismatched Target Link-Layer Address flags `l2_mac_mismatch`.
+    forged_na = Ether(
+        bytes(
+            Ether(src="de:ad:be:ef:00:99", dst="33:33:00:00:00:01")
+            / IPv6(src="fe80::99", dst="ff02::1")
+            / ICMPv6ND_NA(tgt="2001:db8::20", R=0, S=0, O=1)
+            / ICMPv6NDOptDstLLAddr(lladdr="aa:bb:cc:dd:ee:20")
+        )
+    )
+    na_event = parse_packet(forged_na, now=201.0)
+    assert na_event is not None
+    assert na_event.source == "ndp"
+    assert na_event.mac == "aa:bb:cc:dd:ee:20"
+    assert na_event.frame_mac == "de:ad:be:ef:00:99"
+    assert na_event.l2_mac_mismatch is True
+    assert na_event.ipv6 == "2001:db8::20"
+    assert na_event.ipv6_link_local == "fe80::99"
+
+    # Router Advertisement sets `is_router_advertisement=True`.
+    ra_pkt = Ether(
+        bytes(
+            Ether(src="aa:bb:cc:dd:ee:01", dst="33:33:00:00:00:01")
+            / IPv6(src="fe80::1", dst="ff02::1")
+            / ICMPv6ND_RA()
+            / ICMPv6NDOptSrcLLAddr(lladdr="aa:bb:cc:dd:ee:01")
+        )
+    )
+    ra_event = parse_packet(ra_pkt, now=202.0)
+    assert ra_event is not None
+    assert ra_event.source == "ndp"
+    assert ra_event.is_router_advertisement is True
+    assert ra_event.ipv6_link_local == "fe80::1"
+
+    # DHCPv6 client Solicit extracts Client FQDN hostname and link-local IPv6.
+    d6_sol = Ether(
+        bytes(
+            Ether(src="aa:bb:cc:dd:ee:30", dst="33:33:00:01:00:02")
+            / IPv6(src="fe80::30", dst="ff02::1:2")
+            / UDP(sport=546, dport=547)
+            / DHCP6_Solicit()
+            / DHCP6OptClientFQDN(fqdn="laptop6.local.")
+        )
+    )
+    sol_event = parse_packet(d6_sol, now=203.0)
+    assert sol_event is not None
+    assert sol_event.source == "dhcp6"
+    assert sol_event.mac == "aa:bb:cc:dd:ee:30"
+    assert sol_event.hostname == "laptop6"
+    assert sol_event.ipv6_link_local == "fe80::30"
+    assert sol_event.is_dhcp_server_reply is False
+
+    # DHCPv6 server Advertise sets `is_dhcp_server_reply=True` and `offered_ip`.
+    d6_adv = Ether(
+        bytes(
+            Ether(src="de:ad:be:ef:00:66", dst="aa:bb:cc:dd:ee:30")
+            / IPv6(src="fe80::66", dst="fe80::30")
+            / UDP(sport=547, dport=546)
+            / DHCP6_Advertise()
+            / DHCP6OptIA_NA(ianaopts=[DHCP6OptIAAddress(addr="2001:db8::99")])
+        )
+    )
+    adv_event = parse_packet(d6_adv, now=204.0)
+    assert adv_event is not None
+    assert adv_event.source == "dhcp6"
+    assert adv_event.mac == "de:ad:be:ef:00:66"
+    assert adv_event.is_dhcp_server_reply is True
+    assert adv_event.offered_ip == "2001:db8::99"
+
+    # mDNS over IPv6 extracts AAAA, hostname, PTR services, and TXT hardware model.
+    mdns_v6 = Ether(
+        bytes(
+            Ether(src="aa:bb:cc:dd:ee:10", dst="33:33:00:00:00:fb")
+            / IPv6(src="fe80::10", dst="ff02::fb")
+            / UDP(sport=5353, dport=5353)
+            / DNS(
+                qr=1,
+                an=[
+                    DNSRR(
+                        rrname=b"_airplay._tcp.local.",
+                        type="PTR",
+                        rdata=b"Living._airplay._tcp.local.",
+                    ),
+                    DNSRR(
+                        rrname=b"Living._airplay._tcp.local.",
+                        type="TXT",
+                        rdata=[b"model=iPhone15,2"],
+                    ),
+                    DNSRR(rrname=b"iphone.local.", type="AAAA", rdata="2001:db8::10"),
+                ],
+            )
+        )
+    )
+    mdns_event = parse_packet(mdns_v6, now=205.0)
+    assert mdns_event is not None
+    assert mdns_event.source == "mdns"
+    assert mdns_event.hostname == "iphone"
+    assert mdns_event.ipv6 == "2001:db8::10"
+    assert mdns_event.ipv6_link_local == "fe80::10"
+    assert mdns_event.device_model == "Apple iPhone (iPhone15,2)"
+    assert mdns_event.os_hint == "iOS"
+    assert mdns_event.mdns_services == ("_airplay._tcp",)
+
+    # DHCPv4 client request extracts Option 60 / Option 55 OS fingerprint.
+    dhcp_fp = Ether(
+        bytes(
+            Ether(src="aa:bb:cc:dd:ee:12", dst="ff:ff:ff:ff:ff:ff")
+            / IP(src="0.0.0.0", dst="255.255.255.255")
+            / UDP(sport=68, dport=67)
+            / BOOTP(op=1, chaddr=bytes.fromhex("aabbccddee12"))
+            / DHCP(
+                options=[
+                    ("message-type", "request"),
+                    ("vendor_class_id", b"android-dhcp-14"),
+                    ("param_req_list", [1, 3, 6, 15, 26, 28, 51, 58, 59]),
+                    "end",
+                ]
+            )
+        )
+    )
+    fp_event = parse_packet(dhcp_fp, now=206.0)
+    assert fp_event is not None
+    assert fp_event.os_hint == "Android 14"
+
+
+async def test_active_prober_dual_stack_ipv6_fallback_and_ndp_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fall back to unicast ICMPv6 NS when IPv4 is absent or unanswered, and verify NA MACs."""
+    from scapy.layers.inet6 import ICMPv6ND_NA, ICMPv6NDOptDstLLAddr, IPv6
+
+    queue: asyncio.Queue[NetworkEvent] = asyncio.Queue()
+    v4_calls: list[tuple[str, str]] = []
+    v6_calls: list[tuple[str, str]] = []
+
+    async def fail_v4(ip: str, mac: str) -> bool:
+        v4_calls.append((ip, mac))
+        return False
+
+    async def ok_v6(ipv6: str, mac: str) -> bool:
+        v6_calls.append((ipv6, mac))
+        return True
+
+    targets = [
+        GraceTarget(
+            mac="aa:bb:cc:dd:ee:10",
+            ip="192.168.1.50",
+            slug="phone",
+            ipv6_link_local="fe80::10",
+        ),
+        GraceTarget(
+            mac="aa:bb:cc:dd:ee:11",
+            ip=None,
+            slug="v6_only",
+            ipv6_link_local="fe80::11",
+        ),
+    ]
+    prober = ActiveProber(
+        NetworkConfig(ipv6_enabled=True),
+        PresenceConfig(),
+        queue,
+        targets_provider=lambda: targets,
+        probe_transport=fail_v4,
+        probe_v6_transport=ok_v6,
+        clock=lambda: 2000.0,
+    )
+    assert await prober.probe_due_targets() == 2
+    assert v4_calls == [("192.168.1.50", "aa:bb:cc:dd:ee:10")]
+    assert sorted(v6_calls) == [
+        ("fe80::10", "aa:bb:cc:dd:ee:10"),
+        ("fe80::11", "aa:bb:cc:dd:ee:11"),
+    ]
+    events = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert sorted((ev.mac, ev.ipv6_link_local) for ev in events) == [
+        ("aa:bb:cc:dd:ee:10", "fe80::10"),
+        ("aa:bb:cc:dd:ee:11", "fe80::11"),
+    ]
+
+    # Verify `_send_ndp_nudge` enforces MAC equality on NA replies and survives missing interfaces.
+    good_na = (
+        Ether(src="aa:bb:cc:dd:ee:10")
+        / IPv6(src="fe80::10", dst="fe80::1")
+        / ICMPv6ND_NA(tgt="fe80::10")
+        / ICMPv6NDOptDstLLAddr(lladdr="aa:bb:cc:dd:ee:10")
+    )
+    wrong_na = (
+        Ether(src="de:ad:be:ef:00:01")
+        / IPv6(src="fe80::10", dst="fe80::1")
+        / ICMPv6ND_NA(tgt="fe80::10")
+        / ICMPv6NDOptDstLLAddr(lladdr="de:ad:be:ef:00:01")
+    )
+    monkeypatch.setattr(prober_module, "srp1", lambda *_a, **_k: good_na)
+    assert prober_module._send_ndp_nudge("eth0", "fe80::10", "aa:bb:cc:dd:ee:10") is True
+    monkeypatch.setattr(prober_module, "srp1", lambda *_a, **_k: wrong_na)
+    assert prober_module._send_ndp_nudge("eth0", "fe80::10", "aa:bb:cc:dd:ee:10") is False
+    monkeypatch.undo()
+    assert prober_module._send_ndp_nudge("nonexistent0", "fe80::10", "aa:bb:cc:dd:ee:10") is False

@@ -1150,3 +1150,335 @@ async def test_port_drift_scan_respects_concurrency_and_cancels_promptly_on_stop
     await asyncio.wait_for(runner, timeout=1.0)
     assert loop.time() - stopped_at < 0.5
     assert active == 0
+
+
+async def test_rogue_dhcp_v4_and_v6_detection_and_allowlists() -> None:
+    """Detect unauthorized DHCPv4/v6 servers as `CRITICAL` while honoring configured allowlists."""
+    config = AppConfig(
+        network=NetworkConfig(
+            gateway_ip="192.168.1.1",
+            gateway_mac="aa:bb:cc:dd:ee:01",
+        ),
+        security=SecurityConfig(
+            detect_unknown_macs=False,
+            authorized_dhcp_servers=("192.168.1.2", "aa:bb:cc:dd:ee:02"),
+        ),
+    )
+    monitor = SecurityMonitor(config)
+
+    # Legitimate router reply by `gateway_mac` is silent.
+    assert (
+        await monitor.inspect_event(
+            NetworkEvent(
+                timestamp=100.0,
+                mac="aa:bb:cc:dd:ee:01",
+                ip="192.168.1.1",
+                source="dhcp",
+                frame_mac="aa:bb:cc:dd:ee:01",
+                is_dhcp_server_reply=True,
+                offered_ip="192.168.1.50",
+            )
+        )
+        == []
+    )
+    # Explicitly authorized Pi-hole DHCP server (by IP and by MAC) is silent.
+    assert (
+        await monitor.inspect_event(
+            NetworkEvent(
+                timestamp=101.0,
+                mac="aa:bb:cc:dd:ee:99",
+                ip="192.168.1.2",
+                source="dhcp",
+                frame_mac="aa:bb:cc:dd:ee:99",
+                is_dhcp_server_reply=True,
+                offered_ip="192.168.1.51",
+            )
+        )
+        == []
+    )
+
+    # Rogue DHCPv4 spoofing `gateway_ip` from an unauthorized MAC raises `CRITICAL` `ROGUE_DHCP`.
+    rogue_v4 = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=102.0,
+            mac="de:ad:be:ef:00:67",
+            ip="192.168.1.1",
+            source="dhcp",
+            frame_mac="de:ad:be:ef:00:67",
+            is_dhcp_server_reply=True,
+            offered_ip="192.168.1.200",
+        )
+    )
+    assert [(a.event_type, a.severity) for a in rogue_v4] == [("ROGUE_DHCP", "CRITICAL")]
+    assert rogue_v4[0].details["offered_ip"] == "192.168.1.200"
+
+    # Rogue DHCPv6 server reply raises `CRITICAL` `ROGUE_DHCP`.
+    rogue_v6 = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=103.0,
+            mac="de:ad:be:ef:00:68",
+            source="dhcp6",
+            frame_mac="de:ad:be:ef:00:68",
+            ipv6_link_local="fe80::68",
+            is_dhcp_server_reply=True,
+            offered_ip="2001:db8::200",
+        )
+    )
+    assert [(a.event_type, a.severity) for a in rogue_v6] == [("ROGUE_DHCP", "CRITICAL")]
+    assert rogue_v6[0].details["protocol"] == "dhcp6"
+
+
+async def test_rogue_ra_and_ipv6_ndp_spoofing_and_mismatch() -> None:
+    """Detect `ROGUE_RA`, static/gateway `fe80::` IPv6 spoofing, live conflicts, and NDP forgery."""
+    config = AppConfig(
+        network=NetworkConfig(
+            gateway_ip="192.168.1.1",
+            gateway_mac="aa:bb:cc:dd:ee:01",
+        ),
+        security=SecurityConfig(
+            detect_unknown_macs=False,
+            authorized_ra_routers=("aa:bb:cc:dd:ee:03",),
+        ),
+        devices=[
+            DeviceConfig(
+                mac="aa:bb:cc:dd:ee:20",
+                slug="cam_living",
+                name="Cam",
+                role="iot",
+                static_ipv6="2001:db8::20",
+            )
+        ],
+    )
+    monitor = SecurityMonitor(config)
+    monitor.set_host_bindings_provider(
+        lambda: (("192.168.1.5", "2001:db8::5"), "aa:bb:cc:00:00:05")
+    )
+    monitor.refresh_host_binding(now=100.0)
+
+    # Legitimate gateway RA locks its `fe80::1` link-local as static and raises no alert.
+    assert (
+        await monitor.inspect_event(
+            NetworkEvent(
+                timestamp=100.0,
+                mac="aa:bb:cc:dd:ee:01",
+                source="ndp",
+                frame_mac="aa:bb:cc:dd:ee:01",
+                ipv6_link_local="fe80::1",
+                is_router_advertisement=True,
+            )
+        )
+        == []
+    )
+    # Explicitly authorized secondary RA router is silent.
+    assert (
+        await monitor.inspect_event(
+            NetworkEvent(
+                timestamp=101.0,
+                mac="aa:bb:cc:dd:ee:03",
+                source="ndp",
+                frame_mac="aa:bb:cc:dd:ee:03",
+                ipv6_link_local="fe80::3",
+                is_router_advertisement=True,
+            )
+        )
+        == []
+    )
+
+    # Unauthorized Router Advertisement triggers `CRITICAL` `ROGUE_RA`.
+    rogue_ra = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=102.0,
+            mac="de:ad:be:ef:00:aa",
+            source="ndp",
+            frame_mac="de:ad:be:ef:00:aa",
+            ipv6_link_local="fe80::aa",
+            is_router_advertisement=True,
+        )
+    )
+    assert [(a.event_type, a.severity) for a in rogue_ra] == [("ROGUE_RA", "CRITICAL")]
+
+    # Spoofing gateway's locked `fe80::1` or device's `static_ipv6` triggers `CRITICAL` `IP_SPOOF`.
+    gw_spoof = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=103.0,
+            mac="de:ad:be:ef:00:bb",
+            source="ndp",
+            frame_mac="de:ad:be:ef:00:bb",
+            ipv6_link_local="fe80::1",
+        )
+    )
+    assert [(a.event_type, a.severity, a.ip) for a in gw_spoof] == [
+        ("IP_SPOOF", "CRITICAL", "fe80::1")
+    ]
+    assert gw_spoof[0].details["protocol"] == "ndp"
+
+    cam_spoof = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=104.0,
+            mac="de:ad:be:ef:00:bb",
+            source="ndp",
+            frame_mac="de:ad:be:ef:00:bb",
+            ipv6="2001:db8::20",
+        )
+    )
+    assert [(a.event_type, a.severity, a.ip) for a in cam_spoof] == [
+        ("IP_SPOOF", "CRITICAL", "2001:db8::20")
+    ]
+
+    # Spoofing Sentinel's own IPv6 registered via `host_bindings_provider` raises `live_conflict`.
+    host_spoof = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=105.0,
+            mac="de:ad:be:ef:00:cc",
+            source="ndp",
+            frame_mac="de:ad:be:ef:00:cc",
+            ipv6="2001:db8::5",
+        )
+    )
+    assert [(a.event_type, a.severity, a.details["reason"]) for a in host_spoof] == [
+        ("IP_SPOOF", "WARNING", "live_conflict")
+    ]
+
+    # Forged NDP L2 mismatch emits `ARP_MAC_MISMATCH` with `protocol="ndp"`.
+    ndp_mismatch = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=106.0,
+            mac="aa:bb:cc:dd:ee:20",
+            source="ndp",
+            frame_mac="de:ad:be:ef:00:dd",
+            ipv6="2001:db8::20",
+        )
+    )
+    assert [(a.event_type, a.details["protocol"]) for a in ndp_mismatch] == [
+        ("ARP_MAC_MISMATCH", "ndp")
+    ]
+
+
+async def test_strict_iot_expected_ports_and_allowed_domains_policies(tmp_path: Path) -> None:
+    """Enforce strict `expected_ports` and `allowed_domains` as `CRITICAL` without auto-learning."""
+    from netpresence.models import DnsQueryEntry
+
+    cam_mac = "aa:bb:cc:dd:ee:20"
+    plug_mac = "aa:bb:cc:dd:ee:21"
+    config = AppConfig(
+        devices=[
+            DeviceConfig(
+                mac=cam_mac,
+                slug="cam_strict",
+                name="Strict Camera",
+                role="iot",
+                expected_ports=(80, 554),
+                allowed_domains=("pool.ntp.org", "*.vendor.example"),
+            ),
+            DeviceConfig(
+                mac=plug_mac,
+                slug="plug_zero",
+                name="Zero-Port Plug",
+                role="iot",
+                expected_ports=(),
+                allowed_domains=(),
+            ),
+        ],
+    )
+    now = 1000.0
+
+    async def fake_scanner(ip: str, _ports: Sequence[int]) -> set[int]:
+        return {80, 554, 23} if ip == "192.168.1.60" else {80}
+
+    targets = [
+        IotScanTarget(
+            mac=cam_mac,
+            ip="192.168.1.60",
+            slug="cam_strict",
+            state=PresenceState.HOME,
+            ipv6="2001:db8::60",
+        ),
+        IotScanTarget(
+            mac=plug_mac,
+            ip="192.168.1.61",
+            slug="plug_zero",
+            state=PresenceState.HOME,
+        ),
+    ]
+
+    async with DeviceRepository(tmp_path / "strict_iot.db") as repo:
+        monitor = SecurityMonitor(
+            config,
+            repository=repo,
+            port_scanner=fake_scanner,
+            iot_targets_provider=lambda: targets,
+            clock=lambda: now,
+        )
+
+        # First scan alerts `CRITICAL` immediately (no baseline learning) and never writes baseline.
+        cam_alert = await monitor.scan_iot_ports("192.168.1.60", cam_mac)
+        assert cam_alert is not None
+        assert cam_alert.severity == "CRITICAL"
+        assert cam_alert.event_type == "PORT_DRIFT"
+        assert cam_alert.details["reason"] == "policy_violation"
+        assert cam_alert.details["new_ports"] == [23]
+        assert await repo.get_iot_port_baseline(cam_mac) == (False, set(), None)
+
+        # Empty `expected_ports=()` rejects any open port as `CRITICAL`.
+        plug_alert = await monitor.scan_iot_ports("192.168.1.61", plug_mac)
+        assert plug_alert is not None
+        assert plug_alert.severity == "CRITICAL"
+        assert plug_alert.details["new_ports"] == [80]
+
+        # Re-scanning after cooldown alerts again because strict ports are never auto-learned.
+        now = 1100.0
+        cam_again = await monitor.scan_iot_ports("192.168.1.60", cam_mac)
+        assert cam_again is not None
+        assert cam_again.severity == "CRITICAL"
+
+        # Strict DNS `allowed_domains` enforces immediately (even at t=0) and correlates IPv6 too.
+        allowed_queries = [
+            DnsQueryEntry(timestamp=1101.0, client_ip="192.168.1.60", domain="pool.ntp.org"),
+            DnsQueryEntry(timestamp=1102.0, client_ip="2001:db8::60", domain="api.vendor.example"),
+        ]
+        assert await monitor.inspect_dns_queries(allowed_queries) == []
+
+        disallowed_queries = [
+            DnsQueryEntry(timestamp=1103.0, client_ip="2001:db8::60", domain="evil-vendor.example"),
+            DnsQueryEntry(timestamp=1104.0, client_ip="192.168.1.61", domain="anything.example"),
+        ]
+        dns_alerts = await monitor.inspect_dns_queries(disallowed_queries)
+        assert len(dns_alerts) == 2
+        assert all(a.severity == "CRITICAL" and a.event_type == "DNS_ANOMALY" for a in dns_alerts)
+        assert all(a.details["reason"] == "policy_violation" for a in dns_alerts)
+        assert await repo.get_iot_dns_baseline(cam_mac) == (None, set())
+
+        # Re-querying after cooldown still triggers `CRITICAL` (never auto-learned).
+        now = 1200.0
+        repeat_alerts = await monitor.inspect_dns_queries(
+            [
+                DnsQueryEntry(
+                    timestamp=1200.0, client_ip="192.168.1.60", domain="evil-vendor.example"
+                )
+            ]
+        )
+        assert len(repeat_alerts) == 1
+        assert repeat_alerts[0].severity == "CRITICAL"
+
+
+async def test_new_device_includes_passive_fingerprint_metadata() -> None:
+    """Attach passive `device_model`, `os_hint`, and `mdns_services` to `NEW_DEVICE` alerts."""
+    config = _build_security_config(telegram_enabled=False)
+    monitor = SecurityMonitor(config)
+    alerts = await monitor.inspect_event(
+        NetworkEvent(
+            timestamp=500.0,
+            mac="02:aa:bb:cc:dd:99",
+            ip="192.168.1.99",
+            source="mdns",
+            hostname="guest-iphone",
+            device_model="Apple iPhone (iPhone15,2)",
+            os_hint="iOS",
+            mdns_services=("_airplay._tcp", "_companion-link._tcp"),
+        )
+    )
+    assert len(alerts) == 1
+    assert alerts[0].event_type == "NEW_DEVICE"
+    assert alerts[0].details["device_model"] == "Apple iPhone (iPhone15,2)"
+    assert alerts[0].details["os_hint"] == "iOS"
+    assert alerts[0].details["mdns_services"] == ["_airplay._tcp", "_companion-link._tcp"]

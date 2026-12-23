@@ -1,4 +1,4 @@
-"""Active probing: unicast nudges (UDP/5353 mDNS + ARP) in `GRACE` and soft ARP subnet sweeps."""
+"""Active probing: dual-stack unicast nudges in `GRACE` and soft ARP subnet sweeps."""
 
 import asyncio
 import contextlib
@@ -8,7 +8,15 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
 
+from scapy.arch import get_if_hwaddr
 from scapy.error import Scapy_Exception
+from scapy.layers.inet6 import (
+    ICMPv6ND_NA,
+    ICMPv6ND_NS,
+    ICMPv6NDOptDstLLAddr,
+    ICMPv6NDOptSrcLLAddr,
+    IPv6,
+)
 from scapy.layers.l2 import ARP, Ether
 from scapy.sendrecv import srp, srp1
 
@@ -27,6 +35,7 @@ _MDNS_WAKE_QUERY = bytes.fromhex(
 _SWEEP_REPLY_TIMEOUT_SEC = 1.0
 
 ProbeTransport = Callable[[str, str], Awaitable[bool]]
+ProbeV6Transport = Callable[[str, str], Awaitable[bool]]
 SweepTransport = Callable[[Sequence[str]], Awaitable[list[tuple[str, str]]]]
 TargetsProvider = Callable[[], Sequence[GraceTarget]]
 
@@ -57,6 +66,40 @@ def _send_udp_and_arp_nudge(interface: str, ip: str, mac: str) -> bool:
 
     # Require an exact MAC match: if the DHCP server reassigned `ip` to another host while the
     # tracked device was away, the new host's ARP reply must not falsely mark the old device home.
+    return reply_mac == mac
+
+
+def _send_ndp_nudge(interface: str, ipv6: str, mac: str) -> bool:
+    """Send a unicast ICMPv6 Neighbor Solicitation to `ipv6` and verify the NA reply's MAC."""
+    frame = Ether(dst=mac) / IPv6(dst=ipv6) / ICMPv6ND_NS(tgt=ipv6)
+    try:
+        src_mac = normalize_mac(str(get_if_hwaddr(interface)))
+    except Exception:
+        src_mac = None
+    if src_mac is not None:
+        frame = frame / ICMPv6NDOptSrcLLAddr(lladdr=src_mac)
+
+    try:
+        reply = srp1(frame, iface=interface, timeout=1, verbose=False)
+    except (OSError, ValueError, Scapy_Exception) as exc:
+        logger.debug("Unicast ICMPv6 NS probe failed for %s (%s): %s", ipv6, mac, exc)
+        return False
+
+    if reply is None or not reply.haslayer(ICMPv6ND_NA):
+        return False
+
+    raw_mac: object = None
+    if reply.haslayer(ICMPv6NDOptDstLLAddr):
+        raw_mac = reply[ICMPv6NDOptDstLLAddr].lladdr
+    elif reply.haslayer(Ether):
+        raw_mac = reply[Ether].src
+    if raw_mac is None:
+        return False
+
+    try:
+        reply_mac = normalize_mac(str(raw_mac))
+    except ValueError:
+        return False
     return reply_mac == mac
 
 
@@ -113,7 +156,9 @@ async def _wait_or_stop(stop_event: asyncio.Event | None, delay_sec: float) -> b
 class ActiveProber:
     """Wakes Doze-sleeping Wi-Fi devices and discovers quiet LAN hosts via soft ARP sweeps.
 
-    * `GRACE` probing: sends unicast nudges every `probe_interval_sec` to known hosts in `GRACE`.
+    * `GRACE` probing: sends unicast nudges every `probe_interval_sec` to known hosts in `GRACE`
+      over IPv4 (UDP/5353 + ARP) and, when IPv6 is enabled and a link-local address is known,
+      falls back to unicast ICMPv6 Neighbor Solicitation.
     * Soft sweep: sends rate-limited ARP who-has probes across `network.subnet` every
       `sweep_interval_sec`, capped at `sweep_rate_pps` requests per second.
 
@@ -128,6 +173,7 @@ class ActiveProber:
         *,
         targets_provider: TargetsProvider | None = None,
         probe_transport: ProbeTransport | None = None,
+        probe_v6_transport: ProbeV6Transport | None = None,
         sweep_transport: SweepTransport | None = None,
         clock: Callable[[], float] = time.time,
         monotonic_clock: Callable[[], float] | None = None,
@@ -139,6 +185,9 @@ class ActiveProber:
         self._event_queue = event_queue
         self._targets_provider = targets_provider
         self._probe_transport: ProbeTransport = probe_transport or self._default_probe_transport
+        self._probe_v6_transport: ProbeV6Transport = (
+            probe_v6_transport or self._default_probe_v6_transport
+        )
         self._sweep_transport: SweepTransport = sweep_transport or self._default_sweep_transport
         self._clock = clock
         self._monotonic: Callable[[], float] = monotonic_clock or (
@@ -149,8 +198,23 @@ class ActiveProber:
         self._sweep_batch_period_sec = sweep_batch_period_sec
         self._sweep_hosts = [str(host) for host in ipaddress.IPv4Network(config.subnet).hosts()]
 
+    def update_config(
+        self,
+        network_config: NetworkConfig,
+        presence_config: PresenceConfig,
+    ) -> None:
+        """Apply updated probe intervals, sweep rates, and target subnet live."""
+        self._config = network_config
+        self._presence_config = presence_config
+        self._sweep_hosts = [
+            str(host) for host in ipaddress.IPv4Network(network_config.subnet).hosts()
+        ]
+
     async def _default_probe_transport(self, ip: str, mac: str) -> bool:
         return await asyncio.to_thread(_send_udp_and_arp_nudge, self._config.interface, ip, mac)
+
+    async def _default_probe_v6_transport(self, ipv6: str, mac: str) -> bool:
+        return await asyncio.to_thread(_send_ndp_nudge, self._config.interface, ipv6, mac)
 
     async def _default_sweep_transport(self, ips: Sequence[str]) -> list[tuple[str, str]]:
         return await asyncio.to_thread(
@@ -161,13 +225,20 @@ class ActiveProber:
             _SWEEP_REPLY_TIMEOUT_SEC,
         )
 
-    def _enqueue_probe_event(self, ip: str, mac: str) -> bool:
+    def _enqueue_probe_event(
+        self,
+        ip: str | None,
+        mac: str,
+        *,
+        ipv6_link_local: str | None = None,
+    ) -> bool:
         event = NetworkEvent(
             timestamp=self._clock(),
             mac=mac,
             ip=ip,
             source="probe",
             monotonic_ts=self._monotonic(),
+            ipv6_link_local=ipv6_link_local,
         )
         try:
             self._event_queue.put_nowait(event)
@@ -176,12 +247,34 @@ class ActiveProber:
             return False
         return True
 
-    async def probe_device(self, ip: str, mac: str) -> None:
-        """Send a UDP/5353 nudge and unicast ARP request to a single device in `GRACE`."""
+    async def probe_device(
+        self,
+        ip: str | None,
+        mac: str,
+        *,
+        ipv6_link_local: str | None = None,
+    ) -> None:
+        """Probe a single `GRACE` host via IPv4 UDP/ARP and/or IPv6 unicast NDP."""
         normalized_mac = normalize_mac(mac)
-        responded = await self._probe_transport(ip, normalized_mac)
-        if responded and self._enqueue_probe_event(ip, normalized_mac):
-            logger.debug("Unicast ARP reply received from %s (%s)", normalized_mac, ip)
+        if ip is not None:
+            responded_v4 = await self._probe_transport(ip, normalized_mac)
+            if responded_v4:
+                if self._enqueue_probe_event(ip, normalized_mac, ipv6_link_local=ipv6_link_local):
+                    logger.debug("Unicast ARP reply received from %s (%s)", normalized_mac, ip)
+                return
+
+        if self._config.ipv6_enabled and ipv6_link_local is not None:
+            responded_v6 = await self._probe_v6_transport(ipv6_link_local, normalized_mac)
+            if responded_v6 and self._enqueue_probe_event(
+                None,
+                normalized_mac,
+                ipv6_link_local=ipv6_link_local,
+            ):
+                logger.debug(
+                    "Unicast ICMPv6 NA reply received from %s (%s)",
+                    normalized_mac,
+                    ipv6_link_local,
+                )
 
     async def probe_due_targets(self) -> int:
         """Probe all `GRACE` targets whose probe interval has elapsed."""
@@ -201,8 +294,14 @@ class ActiveProber:
         due_targets = [
             target
             for target in targets
-            if target.mac not in self._last_probed_at
-            or (mono_now - self._last_probed_at[target.mac]) >= interval
+            if (
+                target.ip is not None
+                or (self._config.ipv6_enabled and target.ipv6_link_local is not None)
+            )
+            and (
+                target.mac not in self._last_probed_at
+                or (mono_now - self._last_probed_at[target.mac]) >= interval
+            )
         ]
         if not due_targets:
             return 0
@@ -213,7 +312,11 @@ class ActiveProber:
         # Bound simultaneous blocking thread-pool probes via semaphore.
         async def _bounded_probe(target: GraceTarget) -> None:
             async with self._semaphore:
-                await self.probe_device(target.ip, target.mac)
+                await self.probe_device(
+                    target.ip,
+                    target.mac,
+                    ipv6_link_local=target.ipv6_link_local,
+                )
 
         await asyncio.gather(*(_bounded_probe(target) for target in due_targets))
         return len(due_targets)
@@ -267,8 +370,9 @@ class ActiveProber:
         """Run both `GRACE` probing and periodic subnet sweeps until `stop_event` is set."""
         sweep_active = self._presence_config.sweep_enabled and bool(self._sweep_hosts)
         logger.info(
-            "ActiveProber started (probe_interval=%ds, sweep=%s)",
+            "ActiveProber started (probe_interval=%ds, ipv6=%s, sweep=%s)",
             self._presence_config.probe_interval_sec,
+            "on" if self._config.ipv6_enabled else "off",
             (
                 f"{self._config.subnet} every {self._presence_config.sweep_interval_sec}s "
                 f"at {self._presence_config.sweep_rate_pps} pps"

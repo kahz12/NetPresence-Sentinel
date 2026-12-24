@@ -802,12 +802,11 @@ def test_gitignore_and_repository_sanitization_invariants() -> None:
     )
     assert kept_proc.stdout.splitlines() == []
 
-    # No tracked file in the repository may contain a PEM private key block.
-    private_key_re = re.compile(r"-----" + r"BEGIN [A-Z ]*PRIVATE KEY" + r"-----")
+    # No tracked file in the repository may contain a PEM private key block. Scan raw bytes so
+    # binary assets such as documentation images are covered too.
+    private_key_re = re.compile(rb"-----" + rb"BEGIN [A-Z ]*PRIVATE KEY" + rb"-----")
     tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
-    offenders = [
-        rel for rel in tracked if private_key_re.search((root / rel).read_text(encoding="utf-8"))
-    ]
+    offenders = [rel for rel in tracked if private_key_re.search((root / rel).read_bytes())]
     assert offenders == []
 
 

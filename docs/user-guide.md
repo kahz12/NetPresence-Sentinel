@@ -41,13 +41,17 @@ and has two jobs:
 
 Results are published to Home Assistant through MQTT Auto-Discovery: the entities appear on their
 own, with no configuration written in Home Assistant. Critical alerts can also be delivered
-through Telegram, so they keep working even when Home Assistant or the MQTT broker is down.
+through Telegram or webhooks, so they keep working even when Home Assistant or the MQTT broker is
+down.
 
 ### 1.2 What it does not do
 
 - **It does not intercept traffic.** It performs no ARP spoofing and no man-in-the-middle attacks:
-  it only listens to broadcasts (ARP, DHCP, mDNS) and sends lightweight probes.
-- **It does not use IPv6 for presence.** Detection relies on ARP and DHCP over IPv4.
+  it only listens to discovery traffic (ARP, DHCP, mDNS and ICMPv6 NDP) and sends lightweight
+  probes.
+- **It does not sweep IPv6 networks.** IPv6 devices are detected from the traffic they send, and
+  are probed directly during `GRACE`. The periodic sweep that finds silent machines covers IPv4
+  only.
 - **It does not see devices outside its network segment.** It only detects machines on the same
   layer 2 network (the same subnet and VLAN). It does not see Thread, Zigbee or Bluetooth devices,
   because they have no address of their own on the Wi-Fi or Ethernet network.
@@ -57,7 +61,7 @@ through Telegram, so they keep working even when Home Assistant or the MQTT brok
 ### 1.3 How it works
 
 ```text
-  sniffer (ARP/DHCP/mDNS)   prober (GRACE probes + soft sweep)
+  sniffer (ARP/DHCP/mDNS/NDP)   prober (GRACE probes + soft sweep)
               \                 /
                v               v
             event queue (asyncio)
@@ -70,17 +74,18 @@ through Telegram, so they keep working even when Home Assistant or the MQTT brok
     security rules       MQTT bridge  ---> Home Assistant
           |
           v
-   Telegram notifier (CRITICAL + selected types)
+   notifier: Telegram, webhooks (CRITICAL + selected types)
 ```
 
-1. The **sniffer** captures, in a dedicated thread, the ARP, DHCP and mDNS packets that travel
-   across the network and turns them into events.
+1. The **sniffer** captures, in a dedicated thread, the ARP, DHCP, mDNS and ICMPv6 NDP packets
+   that travel across the network and turns them into events.
 2. The **prober** sends targeted probes to devices that have been silent for a while and
    periodically sweeps the subnet with ARP to discover machines that never talk.
 3. The **state engine** decides for each device whether it is `HOME`, `GRACE` or `AWAY`.
 4. The **security rules** inspect every event and raise alerts.
 5. The **MQTT bridge** publishes states, metrics and alerts for Home Assistant.
-6. The **notifier** sends critical alerts, and alerts of the types you select, through Telegram.
+6. The **notifier** sends critical alerts, and alerts of the types you select, through Telegram
+   and webhooks.
 
 ---
 
@@ -123,6 +128,7 @@ exactly those two capabilities to an unprivileged user.
 | MQTT broker (Mosquitto or the Home Assistant add-on) | Yes | Publishing states and alerts |
 | Home Assistant with the MQTT integration | Recommended | Entities, dashboards and automations |
 | Telegram bot | No | Out-of-band alerts |
+| ntfy, Discord, Slack or your own webhook | No | Out-of-band alerts |
 | AdGuard Home or Pi-hole | No | DNS correlation for IoT devices |
 
 ---
@@ -1302,13 +1308,15 @@ So you know what to expect on your network:
 | Traffic | Frequency |
 | :--- | :--- |
 | ARP to the whole subnet | At startup and every `sweep_interval_sec`, at `sweep_rate_pps` |
-| Targeted UDP 5353 and ARP | Every `probe_interval_sec` to devices in `GRACE` |
+| Targeted UDP 5353, ARP and ICMPv6 NS | Every `probe_interval_sec` to devices in `GRACE` |
 | TCP connections to the audited ports | Every `port_drift_interval_hours` per `iot` device |
 | HTTP to AdGuard Home or Pi-hole | Every `dns.poll_interval_sec`, if enabled |
 | HTTPS to `api.telegram.org` | Only when sending alerts, if enabled |
+| HTTP or HTTPS to each URL in `notifications.webhooks` | Only when sending alerts, if configured |
 | MQTT to the broker | Continuous |
 
-No data leaves your network except the Telegram messages.
+The daemon sends data outside your network only through Telegram and webhooks, and only if you
+configure them. A webhook to a server of your own, such as a local `ntfy`, stays on your network.
 
 ---
 
@@ -1317,10 +1325,10 @@ No data leaves your network except the Telegram messages.
 - **Least privilege.** The daemon runs as an unprivileged user with only `CAP_NET_RAW` and
   `CAP_NET_ADMIN`. In Docker, the filesystem is read-only except `/app/data` and `/tmp`, and
   `no-new-privileges` prevents gaining privileges.
-- **Secrets.** `config.yaml` contains the MQTT password, the Telegram token and the DNS
-  credentials. It is excluded from git and from the Docker image. Protect it with `chmod 600` (or
-  `640` with the service's group). Do not paste it in chats or issues; `--check-config` prints a
-  summary without secrets that you can share.
+- **Secrets.** `config.yaml` contains the MQTT password, the Telegram token, the DNS credentials,
+  the webhook URLs and tokens, and the HTTP server token. It is excluded from git and from the
+  Docker image. Protect it with `chmod 600` (or `640` with the service's group). Do not paste it in
+  chats or issues; `--check-config` prints a summary without secrets that you can share.
 - **Logs.** Tokens and passwords are removed from error messages before they are logged, and the
   HTTP libraries' logging is restricted so that URLs with credentials are never shown.
 - **MQTT broker.** Use a dedicated user with permissions only on `netpresence/#` and
@@ -1419,12 +1427,12 @@ device are derived from `mqtt.base_topic` so they do not collide.
 
 **Can it run on a Raspberry Pi?** Yes, on any Linux with Python 3.12 or Docker.
 
-**What data leaves my network?** Only the Telegram messages, if you enable them. Everything else
-stays on the host and in your MQTT broker.
+**What data leaves my network?** Only the alerts sent through Telegram or external webhooks, if you
+configure them. Everything else stays on the host and in your MQTT broker.
 
 **What happens if Home Assistant goes down?** The daemon keeps working, keeps storing state, and
-critical alerts keep arriving through Telegram. When Home Assistant comes back, the state is
-republished.
+critical alerts keep arriving through Telegram and webhooks, if configured. When Home Assistant
+comes back, the state is republished.
 
 **How long does it take to detect that I am home?** Usually one or two seconds after the phone
 joins the Wi-Fi.

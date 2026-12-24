@@ -49,7 +49,8 @@ _DASHBOARD_HTML = """<!doctype html>
   button { cursor:pointer; background:#21262d; }
   button:hover { border-color:var(--accent); }
   button.danger:hover { border-color:var(--crit); color:var(--crit); }
-  main { max-width:1280px; margin:0 auto; padding:18px 20px; display:grid; gap:18px; }
+  main { max-width:1280px; margin:0 auto; padding:18px 20px; display:grid; gap:18px;
+         grid-template-columns:minmax(0,1fr); }
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
   .card { background:var(--panel); border:1px solid var(--border);
           border-radius:8px; padding:12px; }
@@ -63,6 +64,8 @@ _DASHBOARD_HTML = """<!doctype html>
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
   th { color:var(--muted); font-weight:600; }
+  #events-body td:first-child { white-space:nowrap; }
+  #events-body td:last-child { min-width:280px; overflow-wrap:anywhere; }
   code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
   .badge { display:inline-block; padding:2px 7px; border-radius:999px;
            font-size:11px; font-weight:600; }

@@ -42,6 +42,17 @@ cinco minutos después del último paquete del teléfono.
 - **Libre y abierto.** El código completo tiene licencia MIT, tipado estricto y pruebas en Python
   3.12 a 3.14.
 
+## Capturas
+
+Tomadas de un despliegue con Docker en una red doméstica real. Las direcciones, los nombres y las
+fechas se han sustituido.
+
+![Panel web en una red real con trece dispositivos registrados y eventos recientes](docs/images/dashboard-live.png)
+
+La misma información está disponible desde la línea de comandos:
+
+![Salida del comando de estado con los dispositivos por estado y rol](docs/images/cli-status.png)
+
 ## Inicio rápido
 
 Necesitas un equipo Linux en la misma red que tus dispositivos, Docker con Compose y un broker MQTT

@@ -42,6 +42,17 @@ about five minutes after the phone's last packet.
 - **Free and open.** The full source is MIT licensed, strictly typed, and tested on Python 3.12 to
   3.14.
 
+## Screenshots
+
+Taken from a Docker deployment on a real home network. Addresses, names, and dates have been
+replaced.
+
+![Web panel on a real network with thirteen tracked devices and recent events](docs/images/dashboard-live.png)
+
+The same information is available from the command line:
+
+![Output of the status command listing devices by state and role](docs/images/cli-status.png)
+
 ## Quick start
 
 You need a Linux host on the same network as your devices, Docker with Compose, and an MQTT broker
